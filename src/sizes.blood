@@ -5,6 +5,21 @@ namespace mitosis.serve
 priv const LEAST_MB: u64 = 128
 priv const MOST_MB: u64 = 32768
 
+/// Zero keeps the original snapshot. ARM64 Linux retains its original default
+/// until larger guests under host memory pressure are reliable there.
+priv fn pool_default(budget: u64, arm_linux: bool) -> u64 {
+    if budget == 0 || arm_linux { return 0 }
+    let total = budget >> 20
+    if total <= 1024 { return std.num.min(total, 512) }
+    std.num.min(MOST_MB, total * 7 / 8)
+}
+
+test "pool defaults leave room for reclaim" {
+    assert pool_default(0, false) == 0 && pool_default(8 << 30, true) == 0
+    assert pool_default(256 << 20, false) == 256 && pool_default(1 << 30, false) == 512
+    assert pool_default(8 << 30, false) == 7168 && pool_default(64 << 30, false) == MOST_MB
+}
+
 /// Keeps in boot/ what is needed to boot another machine like the first.
 pub fn keep_boot(image: mitosis.machine.Boot, disk: str, prompt: str) needs { std.sys.Fs, mitosis.host.Host } fails { mitosis.console.Failure } {
     if std.sys.Fs.exists("boot") ?? false { return }
@@ -29,6 +44,12 @@ priv fn sized(mb: u64, client: i32, wait_s: u64) -> str
     if base.frozen.ram == mb << 20 { return "base" }
     let name = "base-$mb"
     if std.sys.Fs.exists("sizes/$name/state") ?? false { return name }
+    // A create can race startup or another create. Only one process should boot
+    // this size and spend a pool seat. Closing the descriptor also covers failures.
+    let building = mitosis.outside.open("sizes/$name.lock", .Appending) catch { e => fail failed(e) }
+    defer { let _ = mitosis.host.Libc.close(building) }
+    if mitosis.host.Libc.flock(building, 2) != 0 { fail wrong(503, "cannot lock $name") }
+    if std.sys.Fs.exists("sizes/$name/state") ?? false { return name }
     if !(std.sys.Fs.exists("boot") ?? false) { fail wrong(409, "only ${base.frozen.ram >> 20} MB machines can be made here until the server has been started once with KERNEL and INITRD") }
     let none: Vec<u8> = []
     let kernel = mitosis.kernel.open(std.sys.Fs.read("boot/kernel") catch { _e => none.clone() }) catch { _e => fail wrong(500, "boot/kernel is damaged") }
@@ -41,7 +62,7 @@ priv fn sized(mb: u64, client: i32, wait_s: u64) -> str
     defer { let _ = mitosis.host.Libc.close(guard) }
     let (seat, launch) = mitosis.pool.room(1, image.booting(), wait_s) catch { e => fail wrong(503, e.text) }
     let disk = if std.sys.Fs.exists("boot/disk") ?? false { "boot/disk" } else { "" }
-    let done = try found_as(image, disk, std.sys.Fs.read_text("boot/prompt") catch { _e => "" }, name, [client, guard], launch, seat)
+    let done = try found_as(image, disk, std.sys.Fs.read_text("boot/prompt") catch { _e => "" }, name, [client, guard, building], launch, seat)
     let _ = mitosis.host.Libc.close(launch)
     if seat >= 0 { let _ = mitosis.host.Libc.close(seat) }
     // Someone else may have been faster.

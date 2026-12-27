@@ -123,7 +123,10 @@ try:
     check("GET / says Running", a.ask("GET", "/")[1]["state"] == "Running")
     check("the shell on the ext4 root answers on stdin and stdout", a.wait(b"~ # "), a.text)
     a.run("mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t tmpfs tmpfs /tmp")
-    got = a.run("cat /proc/cmdline"); check("the guest has the boot_args, and root= and rw", f"{ARGS} hello=there pci=off root=/dev/vda rw" in got, got)
+    got = a.run("cat /proc/cmdline")
+    # x86 assigns the first MMIO slot to the balloon before adding the root drive.
+    balloon_arg = " virtio_mmio.device=4K@0xc0001000:5" if sys.platform == "linux" and os.uname().machine == "x86_64" else ""
+    check("the guest has the boot_args, and root= and rw", f"{ARGS} hello=there pci=off{balloon_arg} root=/dev/vda rw" in got, got)
     got = a.run("mount | grep ' / '"); check("the root is ext4 and writable", "ext4 (rw" in got, got)
     got = a.run("head -n 1 /dev/vdb; echo x > /dev/vdb; cat /sys/block/vdb/ro"); check("the second drive can be read, and not written", "written by the host" in got and got.strip().endswith("1"), got)
     got = a.run("grep MemTotal /proc/meminfo; nproc"); check("memory and vCPU are as configured", 200_000 < int(got.split()[1]) < 262_144 and got.split()[-1] == "1", got)

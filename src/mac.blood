@@ -334,6 +334,7 @@ priv fn mapped(size: u64, fd: i32, shared: bool, writable: bool) -> u64 needs { 
 pub layer MacOs: mitosis.host.Os needs { Darwin, mitosis.host.Libc } {
     fn numbers() -> mitosis.host.Numbers {
         mitosis.host.Numbers {
+            arm_linux: false
             internet: [16, 2], file: [106, 1], nonblock: 4, sol_socket: 0xffff, reuse: 4, send_room: 0x1001, receive_room: 0x1002
             send_time: 0x1005, receive_time: 0x1006, outcome: 0x1007, no_pipe: 0x1022, blocked: 35, refused: 61, in_progress: 36, child_signal: 20, mode_word: 0, nofollow_nonblock: 260
             create: 0x200, exclusive: 0x800, truncate: 0x400, append: 8

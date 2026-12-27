@@ -478,6 +478,7 @@ priv fn epoll_event(bits: u64, name: u64) -> [u64; 2] needs { Abi } {
 pub layer LinuxOs: mitosis.host.Os needs { Abi, Kernel, mitosis.host.Libc } {
     fn numbers() -> mitosis.host.Numbers {
         mitosis.host.Numbers {
+            arm_linux: !Abi.packed()
             internet: [2, 0], file: [1, 0], nonblock: 0x800, sol_socket: 1, reuse: 2, send_room: 7, receive_room: 8
             send_time: 21, receive_time: 20, outcome: 4, no_pipe: 0, blocked: 11, refused: 111, in_progress: 115, child_signal: 17, mode_word: if Abi.packed() { 3 } else { 2 },
             nofollow_nonblock: if Abi.packed() { 0x20800 } else { 0x8800 }

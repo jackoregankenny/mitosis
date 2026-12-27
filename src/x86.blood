@@ -162,7 +162,7 @@ pub layer X86Cpu: mitosis.host.Cpu needs { Kernel, mitosis.host.Libc } {
                 8 => return .Reset
                 6 => {
                     let width = x[6] & 0xff
-                    if x[4] < 0xcc00_0000 || x[4] >= 0xcc40_1000 {
+                    if (x[4] < 0xc000_1000 || x[4] >= 0xc001_4000) && (x[4] < 0xcc00_0000 || x[4] >= 0xcc40_1000) {
                         return .Strange { what: "unknown MMIO", syndrome: 0, pc: 0, address: x[4] }
                     }
                     if (x[6] >> 32) & 0xff == 0 { return .Read { address: x[4] - 0xc000_0000, width } }

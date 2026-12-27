@@ -67,7 +67,8 @@ pub fn ready(fd: i32, timeout: i32) -> bool needs { mitosis.host.Host } {
 /// Each interrupt is acknowledged on `ack`: 'k' to go on, 'e' at the end of the input, 'q' when the machine is done.
 /// When `stop` can be read, `visit` is asked first. The guest is only interrupted, with `halt` set, if that returns false.
 /// macOS can lose an interrupt that lands while the vCPU is already stopping, so it is repeated until acknowledged.
-priv fn watch(vcpu: u64, ack: i32, events: [i32; 8], vsock: i32, stop: i32, input: i32, owner: i32, initial: u64, recheck: bool, halt: std.sync.Atomic<bool>, visit: () -> bool) needs { mitosis.host.Cpu, mitosis.host.Host } {
+priv fn watch(vcpu: u64, ack: i32, events: [i32; 8], vsock: i32, stop: i32, input: i32, owner: i32, initial: u64, initial_mask: u8, recheck: bool, halt: std.sync.Atomic<bool>, visit: () -> bool) needs { mitosis.host.Cpu, mitosis.host.Host } {
+    let mask = initial_mask
     let due = initial
     let open = true
     let halted = false
@@ -78,7 +79,7 @@ priv fn watch(vcpu: u64, ack: i32, events: [i32; 8], vsock: i32, stop: i32, inpu
         fds[1] = wanted(vsock)
         fds[2] = wanted(if halted { -1 } else { stop })
         fds[3] = wanted(if open { input } else { -1 })
-        for i in 0..8 { fds[4 + i] = wanted(events[i]) }
+        for i in 0..8 { fds[4 + i] = wanted(if mask.to_u64() & (1 << i) != 0 { events[i] } else { -1 }) }
         let now = mitosis.host.Os.micros()
         let delay: i32 = if halted { 0 } else if due == 0xffff_ffff_ffff_ffff { -1 } else if due <= now { 0 } else { std.num.min((due - now + 999) / 1000, 2147483647).to_i32() }
         let count = mitosis.host.Libc.poll(mut fds, 13, if recheck && (delay < 0 || delay > 1000) { 1000 } else { delay })
@@ -94,13 +95,14 @@ priv fn watch(vcpu: u64, ack: i32, events: [i32; 8], vsock: i32, stop: i32, inpu
             mitosis.host.Cpu.kick(vcpu)
             if !ready(ack, 2) { continue }
         }
-        let word: [u8; 9] = [0; 9]
+        let word: [u8; 10] = [0; 10]
         let got = mitosis.host.Libc.read(ack, mut word)
         // A signal can cut a read short.
         if got < 0 { continue }
         if got == 0 || word[0] == 'q' { return }
-        if got == 9 {
-            let r = std.bytes.Reader.new(word[1..])
+        if got == 10 {
+            mask = word[9]
+            let r = std.bytes.Reader.new(word[1..9])
             due = r.u64_le() ?? 0xffff_ffff_ffff_ffff
         }
         if word[0] == 'e'  { open = false }
@@ -113,6 +115,7 @@ priv fn drive(mut m: mitosis.machine.Machine, want: Want, ack: i32, mut seen: st
     let events = m.events()
     let vsock = m.vsock_events()
     let input = want.input
+    let mask = m.net_mask()
     let due = m.deadline()
     let since = mitosis.host.Os.micros()
     while true {
@@ -133,7 +136,10 @@ priv fn drive(mut m: mitosis.machine.Machine, want: Want, ack: i32, mut seen: st
                 if halt.load(.Acquire) || ready(want.owner, 0) || (want.recheck && mitosis.host.Os.micros() - since >= 1_000_000) { return .Stopped }
                 let answer: u8 = 0
                 let wake = ready(vsock, 0)
-                for fd in events { if ready(fd, 0) { wake = true; break } }
+                let current = m.net_mask()
+                for i in 0..8 {
+                    if current.to_u64() & (1 << i) != 0 && ready(events[i], 0) { wake = true; break }
+                }
                 if wake {
                     m.wake()
                     answer = 'k'
@@ -143,11 +149,15 @@ priv fn drive(mut m: mitosis.machine.Machine, want: Want, ack: i32, mut seen: st
                     if n > 0 { m.type_in(typed[..n.to_u64()]) } else { input = -1 }
                     answer = if n > 0 { 'k' } else { 'e' }
                 }
-                if ack >= 0 && (answer != 0 || due != m.deadline()) {
+                // Publish even without an outstanding kick. A newly enabled
+                // TAP may already be readable, so poll it again immediately.
+                if ack >= 0 && (answer != 0 || due != m.deadline() || mask != m.net_mask()) {
+                    mask = m.net_mask()
                     due = m.deadline()
                     let msg = std.bytes.Bytes.new()
                     msg.push_byte(answer)
                     msg.push_u64_le(due)
+                    msg.push_byte(mask)
                     while mitosis.host.Libc.write(ack, msg.view_of()) < 0 {}
                 }
             }
@@ -173,9 +183,10 @@ priv fn drive_group(mut m: mitosis.machine.Machine, want: Want, mut seen: std.by
     let id = m.id()
     let recheck = want.recheck
     let from = ack[0]
+    let mask = m.net_mask()
     let delay = m.deadline()
     let end: Result<End, Failure> = scope {
-        let watcher = fork { watch(id, from, events, vsock, stop, input, owner, delay, recheck, halt, visit) }
+        let watcher = fork { watch(id, from, events, vsock, stop, input, owner, delay, mask, recheck, halt, visit) }
         let end = try drive(mut m, want, ack[1], mut seen, halt)
         while mitosis.host.Libc.write(ack[1], b"q") < 0 {}
         std.tasks.Task.join_ok(move watcher)

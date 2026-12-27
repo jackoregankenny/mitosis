@@ -1,6 +1,6 @@
 # A shared memory pool
 
-On ARM64 Linux, testing was limited to a VM on a Mac. This version has not had a full pool test run there. The 100-way fork did not finish within a minute.
+On ARM64 Linux, guests of any size can freeze when the host runs short of memory. Seen in a virtual machine on a Mac; not tested on a real ARM server. Leave plenty of memory free, and don't rely on the memory pool there yet.
 
 Give a server one memory budget, and let its machines grow and shrink inside it:
 
@@ -12,18 +12,25 @@ In another terminal, with the same home directory:
 
 ```sh
 api() { curl -fsS --unix-socket "$HOME/machines/api.sock" "$@"; }
+api http://m/v1/machines -d '{}'                                # up to 7 GiB here on macOS and x86-64 Linux
 api http://m/v1/machines -d '{"memory_mb": 4096}'               # may use up to 4 GB, costs 6 MB now
 api http://m/v1/machines -d '{"count": 50, "wait_s": 30}'       # waits up to 30 s for room
 api http://m/v1/pool
 ```
 
-`--memory` takes `8G`, `512M` or bytes, and at least 256M. Without it nothing is limited, but memory still comes back by itself.
+`--memory` takes `8G`, `512M` or bytes, and at least 256M. Without it there is no shared limit, and memory still comes back by itself.
+
+On macOS and x86-64 Linux, a new machine from `base` defaults to seven eighths of the pool, rounded down to whole MiB and capped at 32768 MiB. This leaves room to reclaim caches while another guest grows. Pools of 1 GiB or less use the smaller of 512 MiB and the pool total.
+
+Without a pool, `base` keeps its original size (normally 512 MiB). ARM64 Linux keeps that same default even with a pool while we investigate stalls under memory pressure. An explicit `memory_mb` still takes precedence on every host. Other snapshots keep their own size.
+
+The ceiling is not a reservation. The warden still charges actual memory, promises and the reserve described below. For instance, a request for 50 machines in an empty 2 GiB pool is refused even when the machines would all be idle.
 
 ## What the API says
 
 | Field | Where | Meaning |
 |---|---|---|
-| `memory_mb` | create | The most this machine may use, 128 to 32768. The default is the size of the snapshot it is made from, which is 512 for `base`. |
+| `memory_mb` | create | The most this machine may use, 128 to 32768. Omit it to use the default above. |
 | `balloon_mib` | create or fork | A target in MiB without a pool, or the largest balloon the pool may request. Zero disables requests. Free page reporting still works. |
 | `wait_s` | create | How long to wait for room. Without it, a create that does not fit fails after a second, with status 503. |
 | `memory_bytes` | machine | What it uses of this computer's memory, measured from outside. Pages it shares with its snapshot do not count. |
@@ -33,7 +40,7 @@ api http://m/v1/pool
 
 `GET /v1/pool` returns `limit_bytes`, `used_bytes`, `promised_bytes`, `free_bytes`, `peak_bytes`, `waiting`, `state` and a list of `machines`. The state is `roomy`, `short` (idle machines are being asked for memory) or `full` (some machines are held, or would be if they grew). Without `--memory` it is a 404.
 
-Only `base` comes in other sizes. Generated images live under `sizes/`, outside the public snapshot tree. A user snapshot called `base-256` has no effect on a fresh machine, even on a case-insensitive disk. The first machine of a new size boots a snapshot for it, which takes 0.2 to 1 s, and later ones start from that. A machine made from any other snapshot has the size of that snapshot, and asking for another is refused:
+Only `base` comes in other sizes. Generated images live under `sizes/`, outside the public snapshot tree. A user snapshot called `base-256` has no effect on a fresh machine, even on a case-insensitive disk. At startup the server prepares the default size in the background while it answers requests. A create that needs that size waits for the snapshot. Other sizes boot on first use. A lock per size prevents duplicate boots. If preparation fails, the next create can try again. A machine made from any other snapshot has the size of that snapshot, and asking for another is refused:
 
 > s4096 has 4096 MB of memory, and so have all machines made from it. Only "base" comes in other sizes
 
@@ -68,6 +75,7 @@ These are `flock` locks in the state directory. Take them in this order:
 
 | Lock | Shared by | Taken alone by |
 |---|---|---|
+| `sizes/base-<MiB>.lock` | — | the first boot of a size, including background preparation |
 | `draft.lock` | snapshot, fork and recovery, from creating the draft until it is published or used | a starting server, to clear `making/` |
 | `launch.lock` | create, fork and a new size, from the grant until the machines are registered and answer | a starting server, to clear `making/` and to check a new budget; a new warden, for a moment, before it admits anyone |
 | `pool.lock` | recovery, from its last look at the generation until the keeper has ended | a server that replaces or retires the warden |
@@ -80,7 +88,7 @@ The warden checks the keeper lock before and after each measurement. A failed sc
 
 The public name `base` still works for reads, creates and forks. Saving over it or deleting it returns 409, including case variants. Generated sizes live outside public snapshots.
 
-1. **Memory runs short.** Under an eighth of the limit is free (at least 64 MB, at most 1 GB, and never less than twice the reserve below). Machines are asked through the balloon for what they freed and for their caches, idle ones first.
+1. **Memory runs short.** Under an eighth of the limit is free (at least 64 MB, at most 1 GB, and never less than twice the reserve below). Machines are asked through the balloon for what they freed and for their caches, idle ones first. On macOS and x86-64 Linux, pools larger than 1 GiB start asking idle guests for already freed pages at twice this threshold. This gives the guest time to return pages before a burst reaches the reserve.
 2. **Memory runs out.** The reserve is the larger of 1/32 of the budget (clamped to 32–256 MiB) and 26,000,000 bytes for every live machine. The latter uses a peak of 13,000 bytes per microsecond over the two-millisecond sampling interval. The controller also projects recent growth across a four-millisecond reaction allowance and accumulates small increases until they reach 256 KiB. Machines that still grow are held, first those above an equal share. A held machine's processor stands still. It uses no CPU and loses nothing.
 3. **There is room again.** Held machines go on, the smallest first. Until half of the pool is free they take turns: one grows until it has stopped for a second, or for 30 seconds at most. If they shared the room, all could get stuck halfway.
 

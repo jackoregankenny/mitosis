@@ -26,7 +26,7 @@ priv struct Create {
     ttl_s: Option<u64> = .None
     env: Vec<str> = []
     cwd: str = ""
-    /// The most memory it can have, or 0 for what the snapshot has. Other sizes than that need `from` to be "base".
+    /// Zero uses the pool default for "base" and the snapshot size otherwise. Only "base" can change size.
     memory_mb: u64 = 0
     /// How long to wait for room in the pool.
     wait_s: u64 = 0
@@ -667,8 +667,13 @@ priv fn hear(fd: i32, mut box: mitosis.wire.Inbox) -> mitosis.wire.Frame needs {
 }
 
 priv fn file_reply(client: i32, fd: i32, mut box: mitosis.wire.Inbox) -> mitosis.wire.Frame needs { mitosis.host.Host } fails { mitosis.http.Wrong } {
+    reply_within(client, fd, mut box, 10)?
+}
+
+/// The agent's next word. Status 400 means that the agent refused, and says why. Status 500 means that it said nothing for `seconds`, or left.
+priv fn reply_within(client: i32, fd: i32, mut box: mitosis.wire.Inbox, seconds: u64) -> mitosis.wire.Frame needs { mitosis.host.Host } fails { mitosis.http.Wrong } {
     let buf: [u8; 65536] = [0; 65536]
-    let deadline = mitosis.host.Os.micros() + 10_000_000
+    let deadline = mitosis.host.Os.micros() + seconds * 1_000_000
     while true {
         if box.next() is .Some(f) {
             if f.kind == 'f' { fail wrong(400, std.text.from_utf8_lossy(f.body)) }
@@ -726,7 +731,7 @@ priv fn put_file(client: i32, id: str, path: str, mode: u64, mut r: mitosis.http
 }
 
 /// Carries out one request.
-priv fn route(client: i32, mut r: mitosis.http.Request)
+priv fn route(client: i32, default_mb: u64, mut r: mitosis.http.Request)
     needs { std.tasks.Tasks, std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.http.Wrong } {
     let p = r.path.clone()
     let n = p.len()
@@ -749,6 +754,7 @@ priv fn route(client: i32, mut r: mitosis.http.Request)
         let reservation = reserve(c.mcp, false, c.count, c.ttl_s ?? 0)?
         defer { if reservation >= 0 { let _ = mitosis.host.Libc.close(reservation) } }
         let dir = "snapshots/${c.from}"
+        if c.from == "base" && c.memory_mb == 0 { c.memory_mb = default_mb }
         if c.from == "base" && c.memory_mb != 0 {
             if c.wait_s > 86_400 { fail wrong(400, "wait_s can be a day at most") }
             let name = sized(c.memory_mb, client, c.wait_s)?
@@ -864,13 +870,13 @@ priv fn route(client: i32, mut r: mitosis.http.Request)
 }
 
 /// The whole life of the process that handles one connection.
-priv fn handle(client: i32, token: str)
+priv fn handle(client: i32, token: str, default_mb: u64)
     needs { std.tasks.Tasks, std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } {
     mitosis.sock.patient(client, 60)
     try {
         let .Some(r) = mitosis.http.read(client)? else { return }
         if token != "" && !std.crypto.ct_eq(std.bytes.of_str(r.token), std.bytes.of_str(token)) { fail wrong(401, "send the token: Authorization: Bearer TOKEN") }
-        route(client, mut r)?
+        route(client, default_mb, mut r)?
         mitosis.http.part(client, 0)
     } catch { mitosis.http.Wrong { status, text } => {
         mitosis.http.answer(client, status, std.json.encode(Bad { error: text }))
@@ -984,6 +990,18 @@ pub fn serve(port: u16, e2b: u16, budget: u64) needs { std.tasks.Tasks, std.sys.
     let _ = mitosis.host.Libc.signal(13, 1)
     std.sys.Stdio.eprintln("serving on api.sock${if port == 0 { "" } else { " and 127.0.0.1:$port, whose token is in the file token" }}${if e2b == 0 { "" } else { ", and E2B's clients on 127.0.0.1:$e2b, whose API key is in the file token" }}")
     if warning != "" { std.sys.Stdio.eprintln("mitosis: $warning") }
+    let default_mb = pool_default(budget, mitosis.host.Os.numbers().arm_linux)
+    // The warden is ready. Prepare the size in a child so other requests can proceed.
+    // A failed warmup leaves the usual on-demand boot available.
+    if default_mb != 0 && default_mb != 512 && (std.sys.Fs.exists("boot") ?? false) && !(std.sys.Fs.exists("sizes/base-$default_mb/state") ?? false) {
+        let child = mitosis.host.Libc.fork()
+        if child == 0 {
+            for fd in listeners { if fd >= 0 { let _ = mitosis.host.Libc.close(fd) } }
+            let _ = mitosis.host.Libc.signal(mitosis.host.Os.numbers().child_signal, 1)
+            let _ = try sized(default_mb, -1, 0)
+            mitosis.host.Libc.exit(0)
+        }
+    }
     while true {
         let fds: [u64; 3] = [file.to_u64() | (1 << 32), (if tcp < 0 { 0xffff_ffff } else { tcp.to_u64() }) | (1 << 32), (if guests < 0 { 0xffff_ffff } else { guests.to_u64() }) | (1 << 32)]
         let _ = mitosis.host.Libc.poll(mut fds, 3, if budget != 0 { 100 } else if active.len() == 0 { -1 } else { 500 })
@@ -1016,7 +1034,7 @@ pub fn serve(port: u16, e2b: u16, budget: u64) needs { std.tasks.Tasks, std.sys.
                 let _ = mitosis.host.Libc.close(file)
                 if tcp >= 0 { let _ = mitosis.host.Libc.close(tcp) }
                 if guests >= 0 { let _ = mitosis.host.Libc.close(guests) }
-                if fd == guests { attend_e2b(client, Site { token: secret.clone(), port: e2b }) } else { handle(client, secret) }
+                if fd == guests { attend_e2b(client, Site { token: secret.clone(), port: e2b }) } else { handle(client, secret, default_mb) }
                 mitosis.host.Libc.exit(0)
             }
             let _ = mitosis.host.Libc.close(client)

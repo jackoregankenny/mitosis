@@ -592,7 +592,10 @@ priv fn pass_on(client: i32, site: Site, id: str, port: u64, by_name: bool, mut 
     let call = if port == ENVD { ask(id, 'p', "") } else { ask(id, 't', std.json.encode(mitosis.wire.Door { port: port.to_u16() })) }
     let .Some(fd) = call else { fail wrong(502, lost) }
     let box = mitosis.wire.Inbox.new()
-    let _ = hear(fd, mut box) catch { _e => fail wrong(502, "The sandbox is running but port is not open: $port") }
+    // A busy sandbox takes its time to open many connections at once. Only the sandbox itself knows that a port is not open.
+    let _ = reply_within(-1, fd, mut box, 60) catch { mitosis.http.Wrong { status, .. } =>
+        fail wrong(502, if status == 400 { "The sandbox is running but port is not open: $port" } else { "$lost: it does not respond" })
+    }
     let offers: Vec<str> = []
     let options = std.text.ascii_lower_str(r.headers.lookup("connection") ?? "")
     let protocols = r.headers.lookup("upgrade") ?? ""

@@ -239,6 +239,11 @@ try:
         check(f"the agent does nothing without its key: {path}", a.count(b"HTTP/1.1") == 1 and b"root:" not in a and b"entries" not in a, a)
     check("and the server's own calls are not there", host(f"8080-{id}.localhost", path=ok) == 200 and status(talk(f"GET /sandboxes HTTP/1.1\r\nHost: 49983-{id}.localhost\r\nX-API-Key: {key}\r\n\r\n".encode())[0]) == 401)
     check("a paused sandbox does not answer", e2b("POST", f"/sandboxes/{id}/pause", {})[0] == 204 and status(talk(ask([reply()]))[0]) == 502 and e2b("POST", f"/sandboxes/{id}/connect", {"timeout": 600})[0] == 201 and status(talk(ask([reply()]))[0]) == 200)
+    # A sandbox that is too busy to open the connection at once. Its agent stands still for 12 seconds.
+    agent = m.sh("ps -o pid,ppid,comm | awk '$2 == 1 && /agent/ {print $1}'").stdout.strip()
+    m.sh(f"setsid sh -c 'sleep 0.3; kill -STOP {agent}; sleep 12; kill -CONT {agent}' >/dev/null 2>&1 </dev/null &"); time.sleep(1)
+    a, t = talk(ask([reply("late")]), wait=30); check("a sandbox may take 12 seconds to open a connection", agent.isdigit() and a.endswith(b"late") and t is not None and t > 8, (agent, a, t))
+    a, t = talk(f"GET / HTTP/1.1\r\nHost: 8099-{id}.localhost\r\n\r\n".encode()); check("and a port that nobody listens on is said to be closed at once", status(a) == 502 and b"port is not open: 8099" in a and t is not None and t < 5, (a, t))
     # Many at once: streams that stay open must not lock anyone out.
     # One machine takes about 400 connections, so there are four.
     many = int(os.environ.get("MANY", 400)); held = []; boxes = [id] + [x["sandbox"]["sandboxID"] for x in e2b("POST", f"/sandboxes/{id}/fork", {"count": 3, "timeout": 600})[1]]

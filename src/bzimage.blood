@@ -2,17 +2,105 @@ namespace mitosis.machine
 
 // Keep the serial port, ACPI and devices on separate PIC inputs.
 pub fn pic_irq(spi: u32) -> u64 {
+    if spi >= 32 { return (spi - 32).to_u64() }
     if spi == BALLOON_SPI { return 8 }
     // IOAPIC pins 16..23 serve seven additional NICs and entropy.
     let lines: [u64; 22] = [0, 4, 9, 5, 6, 7, 10, 11, 12, 13, 14, 15, 3, 16, 17, 18, 19, 0, 20, 21, 22, 23]
     lines[spi.to_u64()]
 }
 
-priv fn boot_x86(b: Boot, mem: u64, cpu: mitosis.host.Vcpu, disks: u64, net: u64, vsock: bool, rng: bool, balloon: bool)
+// Intel MP 1.4, chapter 4. The last KiB of conventional memory is
+// reserved by E820, including the 924-byte maximum at 32 processors.
+priv fn mp_table(count: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("_MP_")
+    b.push_u32_le(0x9fc10)
+    b.push_bytes([1,4,0,0,0,0,0,0])
+    let fp = b.into_vec()
+    checksum(mut fp,10)
+    let t = std.bytes.Bytes.new()
+    t.push_str("PCMP")
+    t.push_u16_le((268 + 20*count).to_u16())
+    t.push_bytes([4,0])
+    t.push_str("FC      000000000000")
+    t.push_u32_le(0)
+    t.push_u16_le(0)
+    // v1.19.0 counts the floating pointer too.
+    t.push_u16_le((29 + count).to_u16())
+    t.push_u32_le(0xfee00000)
+    t.push_u32_le(0)
+    for i in 0..count {
+        t.push_bytes([0,i.to_u8(),0x14,if i == 0 { 3 } else { 1 }])
+        t.push_u32_le(0x600)
+        t.push_u32_le(0x201)
+        t.push_u64_le(0)
+    }
+    let io = (count + 1).to_u8()
+    t.push_bytes([1,0])
+    t.push_str("ISA   ")
+    t.push_bytes([2,io,0x14,1])
+    t.push_u32_le(0xfec00000)
+    for i in 0..24u64 { t.push_bytes([3,0,0,0,0,i.to_u8(),io,i.to_u8()]) }
+    t.push_bytes([4,3,0,0,0,0,0,0, 4,1,0,0,0,0,255,1])
+    let table_bytes = t.into_vec()
+    checksum(mut table_bytes,7)
+    for byte in table_bytes { fp.push(byte) }
+    fp
+}
+
+test "MP tables fit the EBDA and checksum independently" {
+    for n in [1u64,4,32] {
+        let data = mp_table(n)
+        assert data.len() == 284 + 20*n && data.len() <= 1024
+        let sum: u64 = 0
+        for i in 0..data.len() {
+            if i == 16 { assert sum % 256 == 0 }
+            sum += data[i].to_u64()
+        }
+        assert sum % 256 == 0
+    }
+}
+
+// One list drives ACPI, exit decoding and interrupt delivery. These
+// offsets identify devices in the common bus, not guest addresses.
+fn fc_bus(disks: u64, net: u64, vsock: bool, rng: bool, balloon: bool) -> Vec<u64> {
+    let bus: Vec<u64> = []
+    if balloon { bus.push(BALLOON) }
+    for i in 0..disks { bus.push(DISK + 4096*i) }
+    for i in 0..net { bus.push(NET + 4096*i) }
+    if vsock { bus.push(VSOCK) }
+    if rng { bus.push(RNG) }
+    bus
+}
+
+fn Machine.route(m: Machine, spi: u32) -> u32 {
+    if m.bus.len() == 0 || spi == UART_SPI { return spi }
+    if spi == IDENTITY_SPI { return 55 }
+    for i in 0..m.bus.len() {
+        let addr = m.bus[i]
+        let line = if addr == BALLOON { BALLOON_SPI } else if addr == RNG { RNG_SPI } else if addr == VSOCK { VSOCK_SPI } else if addr >= NET { net_spi((addr-NET)/4096) } else { disk_spi((addr-DISK)/4096) }
+        if line == spi { return 37 + i.to_u32() }
+    }
+    spi
+}
+
+// linux-loader treats only the first unquoted separator as the
+// boundary between kernel and init arguments.
+pub fn init_at(line: str) -> u64 {
+    let a = std.bytes.of_str(line)
+    let quoted = false
+    for i in 0..a.len() {
+        if a[i] == 34 { quoted = !quoted }
+        if !quoted && i+4 <= a.len() && a[i] == 32 && a[i+1] == 45 && a[i+2] == 45 && a[i+3] == 32 { return i }
+    }
+    a.len()
+}
+
+priv fn boot_x86(b: Boot, mem: u64, cpu: mitosis.host.Vcpu, disks: u64, net: u64, vsock: bool, rng: bool, balloon: bool, bus: [u64])
     needs { mitosis.host.Cpu, mitosis.host.Libc } fails { Error, mitosis.host.Refused } {
     let low_ram = std.num.min(b.ram, mitosis.virtio.LOW_RAM)
     let args = std.bytes.Bytes.new()
-    let split = b.cmdline.find(" -- ") catch { _e => b.cmdline.len() }
+    let split = init_at(b.cmdline)
     args.push_str(b.cmdline[..split])
     let before = b.cmdline[..split].clone()
     if !before.split(" ").contains("pci=off") { args.push_str(" pci=off") }
@@ -57,7 +145,9 @@ priv fn boot_x86(b: Boot, mem: u64, cpu: mitosis.host.Vcpu, disks: u64, net: u64
     let _ = mitosis.host.Libc.copy_words(mem + 0x9000, [0xa003], 8)
     let _ = mitosis.host.Libc.copy_words(mem + 0xa000, [0xb003, 0xc003, 0xd003, 0xe003], 32)
     for i in 0..2048u64 { let _ = mitosis.host.Libc.copy_words(mem + 0xb000 + i * 8, [i * 2 * MB + 0x83], 8) }
-    acpi(mem,b.cpus,disks,net,vsock,rng,balloon)
+    let mp = mp_table(b.cpus)
+    let _ = mitosis.host.Libc.copy_in(mem + 0x9fc00, mp, mp.len())
+    acpi(mem,b.cpus,disks,net,vsock,rng,balloon,bus)
     mitosis.host.Cpu.start(cpu, pc, 0x10000)?
 }
 
@@ -81,7 +171,7 @@ priv fn table(name: str, length: u32, revision: u8) -> std.bytes.Bytes {
     t
 }
 
-priv fn acpi(mem: u64, count: u64, disks: u64, net: u64, vsock: bool, rng: bool, balloon: bool) needs { mitosis.host.Libc } {
+priv fn acpi(mem: u64, count: u64, disks: u64, net: u64, vsock: bool, rng: bool, balloon: bool, bus: [u64]) needs { mitosis.host.Libc } {
     let root = std.bytes.Bytes.new()
     root.push_str("RSD PTR ")
     root.push_byte(0)
@@ -114,7 +204,7 @@ priv fn acpi(mem: u64, count: u64, disks: u64, net: u64, vsock: bool, rng: bool,
     let f = fixed.into_vec()
     f[41] = 4
     f[42] = 14
-    f[46] = 9
+    f[46] = if bus.len() > 0 { 23 } else { 9 }
     f[57] = 6
     f[64] = 4
     f[65] = 6
@@ -156,13 +246,17 @@ priv fn acpi(mem: u64, count: u64, disks: u64, net: u64, vsock: bool, rng: bool,
     body.push_str("_SB_VGID")
     body.push_bytes([10, 128])
     // Enumerate MMIO via ACPI even when CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES is off.
-    for i in 0..disks { virtio_acpi(mut body,i,0xcc00_0000 + i*4096,pic_irq(disk_spi(i))) }
-    for i in 0..net {
-        virtio_acpi(mut body,if i == 0 { 8 } else { 10+i },0xcc10_0000+i*4096,pic_irq(net_spi(i)))
+    if bus.len() > 0 {
+        for i in 0..bus.len() { virtio_acpi(mut body,i,0xc000_1000 + i*4096,5+i) }
+    } else {
+        for i in 0..disks { virtio_acpi(mut body,i,0xcc00_0000 + i*4096,pic_irq(disk_spi(i))) }
+        for i in 0..net {
+            virtio_acpi(mut body,if i == 0 { 8 } else { 10+i },0xcc10_0000+i*4096,pic_irq(net_spi(i)))
+        }
+        if rng { virtio_acpi(mut body,18,0xcc30_0000,pic_irq(RNG_SPI)) }
+        if balloon { virtio_acpi(mut body,10,0xcc40_0000,8) }
+        if vsock { virtio_acpi(mut body,9,0xcc20_0000,7) }
     }
-    if rng { virtio_acpi(mut body,18,0xcc30_0000,pic_irq(RNG_SPI)) }
-    if balloon { virtio_acpi(mut body,10,0xcc40_0000,8) }
-    if vsock { virtio_acpi(mut body,9,0xcc20_0000,7) }
     let aml = table("DSDT", (36 + body.len()).to_u32(), 2)
     aml.push_bytes(body.view_of())
     let dsdt = aml.into_vec()

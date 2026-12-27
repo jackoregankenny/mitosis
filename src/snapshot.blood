@@ -27,6 +27,7 @@ pub struct Frozen {
     pub has_vsock: bool
     /// Their state, disks first and the vsock last. Checked when it is thawed, because only then is there memory to check it against.
     priv devices: std.bytes.Bytes
+    priv fc_mmio: bool = false
     pub has_balloon: bool
     priv legacy_balloon: bool = false
 }
@@ -41,7 +42,7 @@ pub fn Machine.freeze(m: Machine) -> Vec<u8> needs { mitosis.host.Cpu, mitosis.h
     out.push_u32_le(mitosis.host.Cpu.kind())
     out.push_u64_le(m.ram)
     // Low byte counts CPUs. Bits 8 and 9 mark parked CPUs and legacy ARM RAM.
-    out.push_u32_le(m.count.to_u32() | (if m.parked { 256 } else { 0 }) | (if m.base == 0x40000000 { 512 } else { 0 }))
+    out.push_u32_le(m.count.to_u32() | (if m.bus.len() > 0 { 1024 } else { 0 }) | (if m.parked { 256 } else { 0 }) | (if m.base == 0x40000000 { 512 } else { 0 }))
     if m.count > 1 {
         if m.states.len() != m.count { fail mitosis.host.Refused { call: "CPUs still running", code: -1 } }
         for i in 1..m.count {
@@ -172,7 +173,7 @@ pub fn Frozen.parse(bytes: [u8]) -> Option<Frozen> needs { mitosis.host.Cpu } {
     let count = (flags & 255).to_u64()
     let parked = flags & 256 != 0
     let origin: u64 = if flags & 512 != 0 { 0x40000000 } else { RAM }
-    if flags > 1023 || count == 0 || count > 32 || (count == 1 && parked) { return .None }
+    if flags > 2047 || (flags & 1024 != 0 && (version != 8 || mitosis.host.Cpu.kind() != mitosis.host.X86)) || count == 0 || count > 32 || (count == 1 && parked) { return .None }
     if count > 1 {
         states.push([])
         for _i in 1..count {
@@ -196,7 +197,7 @@ pub fn Frozen.parse(bytes: [u8]) -> Option<Frozen> needs { mitosis.host.Cpu } {
     if more >= DISKS || (more > 0 && has & 1 == 0) { return .None }
     let devices = std.bytes.Bytes.new()
     devices.push_bytes(r.take(r.remaining())?)
-    let f = Frozen { version: layout, net_count, parked, origin, states, ram, cpu, line, uart, has_disk: has & 1 != 0, has_net: has & 2 != 0, disks: more + (has & 1).to_u64(), has_vsock: has & 4 != 0, devices, has_balloon: has & 64 != 0, legacy_balloon: has & 192 == 64 }
+    let f = Frozen { fc_mmio: flags & 1024 != 0, version: layout, net_count, parked, origin, states, ram, cpu, line, uart, has_disk: has & 1 != 0, has_net: has & 2 != 0, disks: more + (has & 1).to_u64(), has_vsock: has & 4 != 0, devices, has_balloon: has & 64 != 0, legacy_balloon: has & 192 == 64 }
     // Memory of the right size, at no real address, is enough to see that the devices' state is whole.
     let trial = mitosis.virtio.Ram { host: 0, base: if mitosis.host.Cpu.kind() == mitosis.host.X86 { 0 } else { origin }, size: ram }
     // A read-only disk offers the guest all that others do, and more.
@@ -228,6 +229,7 @@ pub fn Machine.thaw_at(f: Frozen, base: u64, move with: Fittings) -> Machine
     let with = with
     with.balloon = f.has_balloon
     let m = assemble(if f.states.len() == 0 { 1 } else { f.states.len() },base, f.ram, f.origin, move with)?
+    if f.fc_mmio { m.bus = fc_bus(m.disks.len(),m.nets.len(),m.vsocks.len() > 0,m.rng.len() > 0,f.has_balloon) }
     m.backing = -2
     if f.states.len() == 0 { mitosis.host.Cpu.thaw(m.vcpu, f.cpu, 0)? } else {
         m.parked = f.parked
@@ -267,27 +269,27 @@ pub fn Machine.thaw_at(f: Frozen, base: u64, move with: Fittings) -> Machine
 /// Tells the interrupt controller the level of every line, and a new copy that it is one. Only after the controller has its
 /// state back, because restoring it overwrites what the lines did before.
 fn Machine.raise_lines(mut m: Machine) needs { mitosis.host.Cpu } fails { mitosis.host.Refused } {
-    for i in 0..m.disks.len() { mitosis.host.Cpu.line(m.vcpu, disk_spi(i), m.disk_lines[i])? }
-    for i in 0..m.nets.len() { mitosis.host.Cpu.line(m.vcpu, net_spi(i), m.net_lines[i])? }
+    for i in 0..m.disks.len() { mitosis.host.Cpu.line(m.vcpu, m.route(disk_spi(i)), m.disk_lines[i])? }
+    for i in 0..m.nets.len() { mitosis.host.Cpu.line(m.vcpu, m.route(net_spi(i)), m.net_lines[i])? }
     if m.base != 0 {
         m.power_line = m.power.raw() & m.power.enable != 0
         mitosis.host.Cpu.line(m.vcpu, GPIO_SPI, m.power_line)?
     }
     for d in m.rng {
         m.rng_line = d.interrupt != 0
-        mitosis.host.Cpu.line(m.vcpu, RNG_SPI, m.rng_line)?
+        mitosis.host.Cpu.line(m.vcpu, m.route(RNG_SPI), m.rng_line)?
     }
     for b in m.balloons {
         m.balloon_line = b.device.interrupt != 0
-        mitosis.host.Cpu.line(m.vcpu, if m.base == 0x40000000 { 13 } else { BALLOON_SPI }, m.balloon_line)?
+        mitosis.host.Cpu.line(m.vcpu, m.route(if m.base == 0x40000000 { 13 } else { BALLOON_SPI }), m.balloon_line)?
     }
     for (spi, level) in [(UART_SPI, m.line), (VSOCK_SPI, m.vsock_line)] {
-        mitosis.host.Cpu.line(m.vcpu, spi, level)?
+        mitosis.host.Cpu.line(m.vcpu, m.route(spi), level)?
     }
     if m.fresh {
         if m.base == 0 { m.vcpu.generation_changed = true }
-        mitosis.host.Cpu.line(m.vcpu, IDENTITY_SPI, true)?
-        if m.base != 0 { mitosis.host.Cpu.line(m.vcpu, IDENTITY_SPI, false)? }
+        mitosis.host.Cpu.line(m.vcpu, m.route(IDENTITY_SPI), true)?
+        if m.base != 0 { mitosis.host.Cpu.line(m.vcpu, m.route(IDENTITY_SPI), false)? }
         m.fresh = false
     }
 }

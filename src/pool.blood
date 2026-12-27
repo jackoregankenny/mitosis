@@ -394,7 +394,7 @@ priv fn Warden.release(mut w: Warden, now: u64) needs { mitosis.host.Host } {
 }
 
 /// Asks for as much as is missing: idle machines first, and of those the ones that can spare the most.
-priv fn Warden.squeeze(mut w: Warden, missing: u64, now: u64) needs { mitosis.host.Host } {
+priv fn Warden.squeeze(mut w: Warden, missing: u64, now: u64, freed_only: bool) needs { mitosis.host.Host } {
     // What macOS counts twice is not in use at all, so that is cleared up first.
     let wait = false
     for m in mut w.mates {
@@ -417,13 +417,14 @@ priv fn Warden.squeeze(mut w: Warden, missing: u64, now: u64) needs { mitosis.ho
             for i in 0..w.mates.len() {
                 let m = w.mates[i]
                 if !m.soft() || m.held || m.idle != idle || now < m.stubborn_until || now - m.squeeze_at < SECOND / 2 || less(now, m.g[mitosis.machine.GAUGE_TOLD_AT]) > SECOND { continue }
+                if freed_only && (!idle || m.fresh() < 4 * MB) { continue }
                 if m.caches() + m.fresh() < 4 * MB { continue }
                 if best == w.mates.len() || m.caches() + m.fresh() > w.mates[best].caches() + w.mates[best].fresh() { best = i }
             }
             if best == w.mates.len() { break }
             // The guest gives its free pages first, and of those the ones it freed last. Its caches come after all of them.
             let fresh = w.mates[best].fresh()
-            let take = std.num.min(w.mates[best].caches() + fresh, missing)
+            let take = std.num.min(if freed_only { fresh } else { w.mates[best].caches() + fresh }, missing)
             let more = if take <= fresh { take } else { w.mates[best].g[mitosis.machine.GAUGE_FREE] + take - fresh }
             // Every page in the balloon costs the guest a little of its own.
             if take < more / 32 {
@@ -540,6 +541,9 @@ priv fn Warden.pause(w: Warden) -> u64 {
 
 priv fn watch(gen: u64, gate: i32, limit: u64, door: i32, server: i32) needs { std.sys.Fs, mitosis.host.Host, std.Unsafe } {
     let w = Warden { limit, generation: gen, mates: [], seats: [] }
+    // With larger defaults a burst can exhaust the usual margin before the
+    // guest reports pages it already freed. Ask idle guests one margin earlier.
+    let early = limit > 1024 * MB && !mitosis.host.Os.numbers().arm_linux
     while generation() == gen {
         // A launcher and all its unpublished children share the lock across fork.
         if w.recovering && mitosis.host.Libc.flock(gate, 6) == 0 {
@@ -571,7 +575,10 @@ priv fn watch(gen: u64, gate: i32, limit: u64, door: i32, server: i32) needs { s
             let waiting: u64 = 0
             for s in w.seats { if !s.granted { waiting += s.bytes } }
             let wanted = w.low() + w.low() / 2 + waiting
-            if w.free() < w.low() + waiting { w.squeeze(wanted - w.free(), now) }
+            if w.free() < w.low() + waiting { w.squeeze(wanted - w.free(), now, false) }
+            else if early && w.free() < 2 * w.low() {
+                w.squeeze(3 * w.low() - w.free(), now, true)
+            }
         }
         if generation() != gen { return }
         w.admit()

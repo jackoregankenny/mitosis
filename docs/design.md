@@ -1,6 +1,6 @@
 # Inside a fork
 
-On ARM64 Linux, testing was limited to a VM on a Mac. This version has not had a full pool test run there. The 100-way fork did not finish within a minute.
+On ARM64 Linux, guests of any size can freeze when the host runs short of memory. Seen in a virtual machine on a Mac; not tested on a real ARM server. Leave plenty of memory free, and don't rely on the memory pool there yet.
 
 [serve](../src/serve.blood) multiplexes the native and E2B APIs. MCP translates stdio calls to native requests. [Firecracker mode](../src/firecracker.blood) instead handles one VM directly in the API process. Its disk paths refer to host files.
 
@@ -34,7 +34,7 @@ The [vCPU](../src/machine.blood) belongs to its creating thread. On ARM, multipl
 
 ## Firecracker differences
 
-On ARM64 Linux, 91 of 93 [paired checks](../tests/gate/README.md) matched Firecracker v1.19.0. Two log records named Blood source files where Firecracker named Rust files. The gate compares HTTP status, response fields, warnings and guest-visible effects. It does not test binary snapshot interchange. See the [API scope](firecracker.md).
+In v0.1.1 on ARM64 Linux, 91 of 93 [paired checks](../tests/gate/README.md) matched Firecracker v1.19.0. Two log records named Blood source files where Firecracker named Rust files. The gate compares HTTP status, response fields, warnings and guest-visible effects. It does not test binary snapshot interchange. See the [API scope](firecracker.md).
 
 ## Blood 0.0.23
 

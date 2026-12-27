@@ -86,6 +86,7 @@ pub fn ok(code: i32, call: str) fails { Refused } {
 /// The names that systems gave different numbers.
 @derive(Copy)
 pub struct Numbers {
+    pub arm_linux: bool
     /// How a socket address begins, for the internet and for a file.
     pub internet: [u8; 2]
     pub file: [u8; 2]

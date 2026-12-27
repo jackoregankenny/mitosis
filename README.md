@@ -2,7 +2,7 @@
 
 A microVM monitor written in [Blood](https://github.com/anomalyco/blood) that forks running Linux guests.
 
-Apple silicon Macs · ARM64 Linux (tested only in a VM on a Mac) · x86-64 Linux in progress (tested on a rented AMD server).
+Apple silicon Macs · ARM64 Linux in progress (tested only in a VM on a Mac) · x86-64 Linux in progress (tested on a rented AMD server).
 
 [![One live VM forks into 100. Watch the full film.](art/fork.gif)](https://github.com/jackoregankenny/mitosis/releases/download/v0.1.0/mitosis.mp4)
 
@@ -32,7 +32,8 @@ The raw commands above use Mac build paths. [Saved images](SAVED.md) · [Live fo
 ## Memory pool
 
 Set one RAM budget. VMs grow and shrink inside it.
-A VM created from `base` defaults to a 512 MiB ceiling. Setting `memory_mb` to 4096 raises that ceiling to 4 GiB without reserving it.
+With `--memory` on macOS and x86-64 Linux, a VM created from `base` without `memory_mb` can use up to seven eighths of the pool, capped at 32 GiB. Pools of 1 GiB or less keep the 512 MiB default, capped at the pool total. ARM64 Linux keeps the 512 MiB default.
+Set `memory_mb` to choose a ceiling without reserving that much RAM.
 The [warden](POOL.md) measures private footprint, requests balloon reclaim and can suspend a growing guest.
 
 On macOS with ld.lld installed, start a server.
@@ -50,9 +51,11 @@ curl -fsS --unix-socket out/s/api.sock http://m/v1/pool
 
 ## Firecracker API
 
-[Side-by-side checks](tests/gate/README.md) against Firecracker v1.19.0 matched **91/93 on ARM64 Linux** and **90/93 on x86-64 Linux** (Intel/AMD support in progress).
+On ARM64 Linux, **91 of 93** [side-by-side checks](tests/gate/README.md) matched Firecracker v1.19.0. The differences were `log` and `log-fifo`. Mitosis reports source locations in `.blood` files instead of `.rs` files.
 
-Both differ on `log` and `log-fifo` because source locations end in `.blood` instead of `.rs`. On x86-64, `args` also differs because Mitosis enumerates virtio-mmio via ACPI and omits Firecracker’s `virtio_mmio.device=` root disk argument.
+On x86-64 with default networking, two runs matched **90 and 89 of 93**. Besides `log` and `log-fifo`, each run lost one check because the reference Firecracker refused a connection, and one run lost a check to a race in the probe. Each of these matched in the other run.
+
+On ARM64 Linux, pool fault injection, API, balloon and metrics flush tests passed. All 400 proxy streams completed. [Pool limits](#limits) still apply.
 
 On nested AMD EPYC, x86-64 passed boot, eight four-vCPU copies, full and incremental snapshots of a 4 GiB guest, balloon, API and a 100-way fork.
 
@@ -91,13 +94,10 @@ I’m still skeptical of Blood. It was fun.
 
 ## Limits
 
-- ARM64 Linux has only been tested in a virtual machine on a Mac. Forks are slow there. 25 copies took 13.5 s, 50 took 35 s, and 100 did not finish within a minute.
-- The shared memory pool has not had a full test run on ARM64 Linux with this version.
+- On nested ARM64 Linux, forks were slow. 25 copies took 13.5 s, 50 took 35 s, and 100 did not finish within a minute.
+- On ARM64 Linux, guests of any size can freeze when the host runs short of memory. Seen in a virtual machine on a Mac; not tested on a real ARM server. Leave plenty of memory free, and don't rely on the memory pool there yet.
 - Many busy guests with more virtual CPUs than the host has can take over 5 seconds to answer.
-- On ARM64 Linux a 4 GiB guest can freeze under heavy memory pressure.
-- Hundreds of simultaneous proxy streams on ARM64 Linux can return HTTP 502.
-- On x86-64 a guest hands back less memory after each round of filling and freeing it. Saved memory matched byte for byte in all three rounds.
-- x86-64 guest kernels require ACPI. See [Linux requirements](docs/linux.md).
+- On x86-64 a guest hands back less memory after each round of filling and freeing it. The latest three rounds returned 429, 121 and 85 MiB. Saved memory matched byte for byte in all three rounds.
 - Excluded by design: PCI/VFIO, pmem, virtio-mem, vhost-user, enclaves and snapshot interchange with Firecracker.
 
 ## Security

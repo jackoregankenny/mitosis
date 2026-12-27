@@ -806,11 +806,36 @@ priv fn Net.receive_talk(mut n: Net, ram: mitosis.virtio.Ram)
     if budget == 0 { n.udp_due = mitosis.host.Os.micros() + 1000 }
 }
 
+// A TAP is level-triggered. Leave the next frame in the kernel until
+// the guest can accept it. User-mode networking drains its event queue.
+pub fn Net.watchable(n: Net) -> bool {
+    n.tap_fd < 0 || (n.device.live() && n.waiting_tap.len() == 0)
+}
+
+test "TAP readiness follows activation, backpressure and reset" {
+    let n = Net.blank()
+    assert n.watchable()
+    n.tap_fd = 7
+    assert !n.watchable()
+    let ram = mitosis.virtio.Ram { host: 0, base: 0, size: 0 }
+    let _ = n.device.write(0x020, GUEST_CSUM | MERGE, ram)
+    let _ = n.device.write(0x024, 1, ram)
+    let _ = n.device.write(0x020, 1, ram)
+    let _ = n.device.write(0x070, 15, ram)
+    assert n.watchable()
+    n.waiting_tap.push(1)
+    assert !n.watchable()
+    n.waiting_tap.clear()
+    assert n.watchable()
+    let _ = n.device.write(0x070, 0, ram)
+    assert !n.watchable()
+}
+
 /// Handles whatever happened on the host's side. Never waits.
 pub fn Net.wake(mut n: Net, ram: mitosis.virtio.Ram) needs { mitosis.host.Host, std.Unsafe } {
     try {
         if n.tap_fd >= 0 {
-            if !n.device.live() || n.waiting_tap.len() > 0 { return }
+            if !n.watchable() { return }
             n.device.stats.inc("rx_tap_event_count")
             let frame: Vec<u8> = Vec.filled(65562, 0)
             for _i in 0..64 {
