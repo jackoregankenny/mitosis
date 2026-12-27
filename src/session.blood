@@ -1,0 +1,178 @@
+/// The conversations that Claude Code and Codex keep in files. Their format belongs to them and changes, so as little as
+/// possible is read here: where a file is, and whether its last turn has ended.
+namespace mitosis.session
+
+pub enum Agent { Claude, Codex }
+
+pub struct Session {
+    pub id: str
+    /// The whole path of its file.
+    pub file: str
+    /// Where that file goes, from the home folder.
+    pub place: str
+    pub bytes: u64
+}
+
+/// Where the agent keeps its files, and what that place is called in a home folder.
+priv fn root(a: Agent) -> (str, str) needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    match a {
+        .Claude => (std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? "$home/.claude", ".claude")
+        .Codex => (std.sys.Env.var("CODEX_HOME") ?? "$home/.codex", ".codex")
+    }
+}
+
+pub fn good_id(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash != (c == '-') || !(dash || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+/// A new ID, as both make them.
+pub fn fresh() -> str needs { mitosis.host.Host } {
+    let raw: Vec<u8> = Vec.filled(16, 0)
+    mitosis.host.Os.random(mut raw)
+    raw[6] = (raw[6] & 0x0f) | 0x40
+    raw[8] = (raw[8] & 0x3f) | 0x80
+    let b = std.bytes.Bytes.new()
+    for i in 0..16u64 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { b.push_byte('-') }
+        b.push_hex(raw[i].to_u64(), 2, .Lower)
+    }
+    b.to_str() catch { _e => "" }
+}
+
+/// What Claude Code calls the folder for a project: its path, with a dash for all but letters and digits.
+pub fn project(folder: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..folder.len() {
+        let c = folder.byte(i)
+        // It counts as JavaScript does: a character beyond U+FFFF, which takes four bytes here, is two.
+        if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { b.push_byte(c) } else if c >= 0xf0 { b.push_str("--") } else if c < 0x80 || c >= 0xc0 { b.push_byte('-') }
+    }
+    b.to_str() catch { _e => "" }
+}
+
+priv fn names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let none: Vec<std.sys.DirEntry> = []
+    let out = [e.name.clone() for e in std.sys.Fs.list(dir) catch { _e => none }]
+    out.sort()
+    out
+}
+
+priv fn known(at: str, short: str, id: str) -> Option<Session> needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(at) catch { _e => return .None }
+    if s.kind != .File { return .None }
+    .Some(Session { id: id.clone(), file: at.clone(), place: short.clone(), bytes: s.len })
+}
+
+/// All files of Codex's sessions, the newest first: sessions/YEAR/MONTH/DAY/rollout-TIME-ID.jsonl.
+priv fn rollouts(top: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for y in names("$top/sessions") { for m in names("$top/sessions/$y") { for d in names("$top/sessions/$y/$m") { for f in names("$top/sessions/$y/$m/$d") {
+        if f.starts_with("rollout-") && f.ends_with(".jsonl") && f.len() > 50 { out.push("sessions/$y/$m/$d/$f") }
+    } } } }
+    out.reverse()
+    out
+}
+
+/// The conversation with this ID, or, if that is empty, the last one in `folder`.
+pub fn find(a: Agent, id: str, folder: str) -> Option<Session> needs { std.sys.Fs, std.sys.Env } {
+    let (top, short) = root(a)
+    match a {
+        .Claude => {
+            if id != "" {
+                for p in names("$top/projects") { if known("$top/projects/$p/$id.jsonl", "$short/projects/$p/$id.jsonl", id) is .Some(s) { return .Some(s) } }
+                return .None
+            }
+            let p = project(folder)
+            let best: Option<Session> = .None
+            let when: i64 = 0
+            for f in names("$top/projects/$p") {
+                if !f.ends_with(".jsonl") || !good_id(f[..f.len() - 6]) { continue }
+                let s = std.sys.Fs.stat("$top/projects/$p/$f") catch { _e => continue }
+                if s.kind == .File && s.modified.ns > when {
+                    when = s.modified.ns
+                    best = known("$top/projects/$p/$f", "$short/projects/$p/$f", f[..f.len() - 6].clone())
+                }
+            }
+            best
+        }
+        .Codex => {
+            for f in rollouts(top) {
+                let own = std.text.from_utf8_lossy(std.bytes.of_str(f)[f.len() - 42..f.len() - 6])
+                if id != "" && own != id { continue }
+                if id == "" {
+                    let text = std.sys.Fs.read("$top/$f") catch { _e => continue }
+                    let end = std.bytes.find(text, 0, text.len(), b"\n")
+                    let v = std.json.Value.parse(std.text.from_utf8_lossy(text[..end])) catch { _e => continue }
+                    let .Some(p) = v.get_view("payload") else { continue }
+                    if mitosis.reach.text_in(p, "cwd") != .Some(folder.clone()) { continue }
+                }
+                return known("$top/$f", "$short/$f", own)
+            }
+            .None
+        }
+    }
+}
+
+/// The last whole lines of a conversation, which may still be written to.
+pub fn whole(text: [u8]) -> [u8] {
+    let n = text.len()
+    while n > 0 && text[n - 1] != '\n' { n -= 1 }
+    text[..n]
+}
+
+/// Has the agent said its last word in this turn? Copied earlier, a call would be left without its answer.
+pub fn settled(a: Agent, text: [u8]) -> bool {
+    let end = text.len()
+    if end == 0 || text[end - 1] != '\n' { return false }
+    while end > 0 {
+        let start = end - 1
+        while start > 0 && text[start - 1] != '\n' { start -= 1 }
+        let line = std.text.from_utf8_lossy(text[start..end])
+        end = start
+        let v = std.json.Value.parse(line.trim()) catch { _e => continue }
+        let kind = mitosis.reach.text_in(v, "type") ?? ""
+        match a {
+            .Codex => {
+                let .Some(p) = v.get_view("payload") else { continue }
+                match mitosis.reach.text_in(p, "type") ?? "" {
+                    "task_complete" | "turn_complete" | "turn_aborted" => return true
+                    "task_started" | "turn_started" => return false
+                    _ => {}
+                }
+            }
+            .Claude => {
+                if (kind != "assistant" && kind != "user") || v.get_view("isSidechain") == .Some(std.json.Value.Bool { value: true }) { continue }
+                // An interruption is noted as something that the person said.
+                if kind == "user" { return line.contains("[Request interrupted by user") }
+                return !line.contains("\"type\":\"tool_use\"")
+            }
+        }
+    }
+    false
+}
+
+test "a project's folder has the name that Claude Code gives it" {
+    assert project("/Users/a.b/my_app 2") == "-Users-a-b-my-app-2"
+    assert project("/é") == "--"
+}
+
+test "IDs" {
+    provide { mitosis.host.Libc, mitosis.mac.MacOs } { assert good_id(fresh()) && fresh() != fresh() }
+    for x in ["", "../../../../etc/passwd", "123e4567-e89b-42d3-a456-42661417400G", "123e4567-e89b-42d3-a456/426614174000"] { assert !good_id(x) }
+}
+
+test "a turn has ended when the agent said its last word" {
+    let say = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}\n"
+    let call = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"x\"}]}}\n"
+    let answer = "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"x\"}]}}\n"
+    let title = "{\"type\":\"summary\"}\n"
+    assert settled(.Claude, std.bytes.of_str("$call$answer$say$title"))
+    for t in ["", "$say$call", "$say$call$answer", "$say{\"type\"", title] { assert !settled(.Claude, std.bytes.of_str(t)) }
+}

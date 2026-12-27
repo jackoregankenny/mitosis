@@ -1,0 +1,26 @@
+/// SSH carries the command's standard streams. Only the remote client opens the socket.
+namespace mitosis.remote
+
+pub fn run(host: str, args: [str]) -> u8 needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    if host == "" || host.starts_with("-") || host.contains("\n") || host.contains(" ") {
+        fail mitosis.console.Failure { text: "expected an SSH destination after --on" }
+    }
+    let command = "mitosis"
+    for a in args { command = "$command '${a.replace("'", "'\\''")}'" }
+    let tty = args.len() > 0 && args[0] == "shell" && mitosis.host.Libc.isatty(0) == 1
+    let words = ["ssh", if tty { "-tt" } else { "-T" }, "--", host.clone(), command]
+    let base = mitosis.host.guest_memory(1 << 20) catch { _e => fail mitosis.console.Failure { text: "cannot prepare ssh" } }
+    defer { let _ = mitosis.host.Libc.unmap(base, 1 << 20) }
+    let text = std.bytes.Bytes.new()
+    let argv: Vec<u64> = []
+    for word in words {
+        argv.push(base + text.len())
+        text.push_str(word)
+        text.push_byte(0)
+    }
+    argv.push(0)
+    if text.len() > 1 << 20 { fail mitosis.console.Failure { text: "ssh command too long" } }
+    let _ = mitosis.host.Libc.copy_in(base, text.view_of(), text.len())
+    let _ = mitosis.host.Libc.execvp(c"ssh", argv)
+    fail mitosis.console.Failure { text: "cannot start ssh from PATH" }
+}

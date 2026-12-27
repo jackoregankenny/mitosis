@@ -1,0 +1,267 @@
+/// The terminal side of a running machine.
+namespace mitosis.console
+
+/// What went wrong, in words.
+pub struct Failure { pub text: str }
+
+priv fn hex(x: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_hex(x, 1, .Lower)
+    b.to_str() catch { _e => "?" }
+}
+
+pub fn explain(e: mitosis.machine.Error) -> Failure {
+    Failure { text: match e {
+        .TooSmall => "the kernel and initrd do not fit in the machine's memory"
+        .Unhandled { what, syndrome, pc, address } =>
+            "the guest did something unsupported: $what, syndrome 0x${hex(syndrome)}, pc 0x${hex(pc)}, address 0x${hex(address)}"
+    } }
+}
+
+pub fn refused(e: mitosis.host.Refused) -> Failure { Failure { text: "the system refused: ${e.call} (0x${hex((e.code.to_i64() + 0x1_0000_0000).to_u64() & 0xffff_ffff)})" } }
+
+pub fn step(mut m: mitosis.machine.Machine) -> mitosis.machine.Event
+    needs { mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { Failure } {
+    try { m.run()? } catch {
+        mitosis.host.Refused { call, code } => fail refused(mitosis.host.Refused { call, code })
+        e => fail explain(e)
+    }
+}
+
+priv fn ends_with(b: [u8], text: str) -> bool {
+    b.len() >= text.len() && b[b.len() - text.len()..].eq(std.bytes.of_str(text))
+}
+
+/// What to do while a machine runs, and when to come back.
+pub struct Want {
+    /// Return periodically while a keeper has a temporary balloon target.
+    pub recheck: bool = false
+    /// Where typing comes from, or -1.
+    pub input: i32 = -1
+    /// Come back once the guest has printed this. Empty means never.
+    pub until: str = ""
+    /// Come back when this can be read or its other end is closed, or -1.
+    pub owner: i32 = -1
+    pub stop: i32 = -1
+    /// Show what the guest prints. Otherwise it is collected.
+    pub show: bool = false
+    /// Append what the guest prints to this file instead, up to `LOG` bytes, or -1.
+    pub log: i32 = -1
+}
+
+priv const LOG: i64 = 1 << 20
+
+@derive(Copy, std.Eq, std.Show)
+pub enum End { PoweredOff, Printed, Stopped }
+
+// struct pollfd { int fd; short events; short revents; }, asking for input. poll ignores a negative descriptor.
+priv fn wanted(fd: i32) -> u64 { if fd < 0 { 0xffff_ffff } else { fd.to_u64() | (1 << 32) } }
+
+pub fn ready(fd: i32, timeout: i32) -> bool needs { mitosis.host.Host } {
+    if fd < 0 { return false }
+    let fds: [u64; 1] = [wanted(fd)]
+    mitosis.host.Libc.poll(mut fds, 1, timeout) > 0
+}
+
+/// Waits for the outside world, and interrupts the vCPU so that its own thread can deal with it.
+/// Each interrupt is acknowledged on `ack`: 'k' to go on, 'e' at the end of the input, 'q' when the machine is done.
+/// When `stop` can be read, `visit` is asked first. The guest is only interrupted, with `halt` set, if that returns false.
+/// macOS can lose an interrupt that lands while the vCPU is already stopping, so it is repeated until acknowledged.
+priv fn watch(vcpu: u64, ack: i32, events: [i32; 8], vsock: i32, stop: i32, input: i32, owner: i32, initial: u64, recheck: bool, halt: std.sync.Atomic<bool>, visit: () -> bool) needs { mitosis.host.Cpu, mitosis.host.Host } {
+    let due = initial
+    let open = true
+    let halted = false
+    while true {
+        let fds: [u64; 13] = [0; 13]
+        fds[12] = wanted(owner)
+        fds[0] = wanted(ack)
+        fds[1] = wanted(vsock)
+        fds[2] = wanted(if halted { -1 } else { stop })
+        fds[3] = wanted(if open { input } else { -1 })
+        for i in 0..8 { fds[4 + i] = wanted(events[i]) }
+        let now = mitosis.host.Os.micros()
+        let delay: i32 = if halted { 0 } else if due == 0xffff_ffff_ffff_ffff { -1 } else if due <= now { 0 } else { std.num.min((due - now + 999) / 1000, 2147483647).to_i32() }
+        let count = mitosis.host.Libc.poll(mut fds, 13, if recheck && (delay < 0 || delay > 1000) { 1000 } else { delay })
+        if fds[2] >> 48 != 0 {
+            if visit() {
+                if count == 1 { continue }
+            } else {
+                halted = true
+                halt.store(true, .Release)
+            }
+        }
+        if fds[0] >> 48 == 0 {
+            mitosis.host.Cpu.kick(vcpu)
+            if !ready(ack, 2) { continue }
+        }
+        let word: [u8; 9] = [0; 9]
+        let got = mitosis.host.Libc.read(ack, mut word)
+        // A signal can cut a read short.
+        if got < 0 { continue }
+        if got == 0 || word[0] == 'q' { return }
+        if got == 9 {
+            let r = std.bytes.Reader.new(word[1..])
+            due = r.u64_le() ?? 0xffff_ffff_ffff_ffff
+        }
+        if word[0] == 'e'  { open = false }
+    }
+}
+
+priv fn drive(mut m: mitosis.machine.Machine, want: Want, ack: i32, mut seen: std.bytes.Bytes, halt: std.sync.Atomic<bool>) -> End
+    needs { mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { Failure } {
+    let typed: [u8; 256] = [0; 256]
+    let events = m.events()
+    let vsock = m.vsock_events()
+    let input = want.input
+    let due = m.deadline()
+    let since = mitosis.host.Os.micros()
+    while true {
+        match step(mut m)? {
+            .Printed => {
+                if want.show || want.log >= 0 { seen.clear() }
+                m.take_output(mut seen)
+                if want.log >= 0 && mitosis.host.Libc.seek(want.log, 0, 1) < LOG { let _ = mitosis.host.Libc.write(want.log, seen.view_of()) }
+                if want.show { let _ = mitosis.host.Libc.write(1, seen.view_of()) }
+                if !want.show && want.log < 0 {
+                    let keep = std.num.max(1 << 20, want.until.len())
+                    if seen.len() > keep + 65536 { seen.consume(seen.len() - keep) }
+                }
+                if want.until != "" && ends_with(seen.view_of(), want.until) { return .Printed }
+            }
+            // A repeated interrupt can arrive after its cause was dealt with.
+            .More | .Kicked => {
+                if halt.load(.Acquire) || ready(want.owner, 0) || (want.recheck && mitosis.host.Os.micros() - since >= 1_000_000) { return .Stopped }
+                let answer: u8 = 0
+                let wake = ready(vsock, 0)
+                for fd in events { if ready(fd, 0) { wake = true; break } }
+                if wake {
+                    m.wake()
+                    answer = 'k'
+                }
+                if ready(input, 0) {
+                    let n = mitosis.host.Libc.read(input, mut typed)
+                    if n > 0 { m.type_in(typed[..n.to_u64()]) } else { input = -1 }
+                    answer = if n > 0 { 'k' } else { 'e' }
+                }
+                if ack >= 0 && (answer != 0 || due != m.deadline()) {
+                    due = m.deadline()
+                    let msg = std.bytes.Bytes.new()
+                    msg.push_byte(answer)
+                    msg.push_u64_le(due)
+                    while mitosis.host.Libc.write(ack, msg.view_of()) < 0 {}
+                }
+            }
+            .Off | .Reset => return .PoweredOff
+        }
+    }
+    .PoweredOff
+}
+
+/// Runs the machine as `want` says. Everything printed goes to `seen`, unless it is shown.
+priv fn drive_group(mut m: mitosis.machine.Machine, want: Want, mut seen: std.bytes.Bytes, visit: () -> bool) -> End
+    needs { std.tasks.Tasks, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { Failure } {
+    let events = m.events()
+    let vsock = m.vsock_events()
+    let owner = want.owner
+    let stop = want.stop
+    let input = want.input
+    let halt = std.sync.Atomic.new(false)
+    // With nothing to wait for but the guest, one thread will do.
+    if events[0] < 0 && vsock < 0 && stop < 0 && input < 0 && owner < 0 && !m.limited() { return drive(mut m, want, -1, mut seen, halt)? }
+    let ack: [i32; 2] = [0, 0]
+    if mitosis.host.Libc.pipe(mut ack) != 0 { fail Failure { text: "cannot make a pipe" } }
+    let id = m.id()
+    let recheck = want.recheck
+    let from = ack[0]
+    let delay = m.deadline()
+    let end: Result<End, Failure> = scope {
+        let watcher = fork { watch(id, from, events, vsock, stop, input, owner, delay, recheck, halt, visit) }
+        let end = try drive(mut m, want, ack[1], mut seen, halt)
+        while mitosis.host.Libc.write(ack[1], b"q") < 0 {}
+        std.tasks.Task.join_ok(move watcher)
+        end
+    }
+    let _ = mitosis.host.Libc.close(ack[0])
+    let _ = mitosis.host.Libc.close(ack[1])
+    end?
+}
+
+/// Runs until the guest prints `text`.
+pub fn run_until(mut m: mitosis.machine.Machine, text: str, mut seen: std.bytes.Bytes)
+    needs { std.tasks.Tasks, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { Failure } {
+    if run(mut m, Want { until: text.clone() }, mut seen)? != .Printed {
+        fail Failure { text: "the guest stopped before printing \"$text\"" }
+    }
+}
+
+/// Connects this terminal to the machine until the guest powers off.
+pub fn attach(mut m: mitosis.machine.Machine)
+    needs { std.tasks.Tasks, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { Failure } {
+    let tty = mitosis.host.Libc.isatty(0) == 1
+    let saved: [u64; 16] = [0; 16]
+    if tty {
+        let _ = mitosis.host.Libc.tcgetattr(0, mut saved)
+        let raw = saved
+        mitosis.host.Libc.cfmakeraw(mut raw)
+        let _ = mitosis.host.Libc.tcsetattr(0, 0, raw)
+    }
+    let seen = std.bytes.Bytes.new()
+    let end = try run(mut m, Want { input: 0, show: true }, mut seen)
+    if tty { let _ = mitosis.host.Libc.tcsetattr(0, 0, saved) }
+    let _ = end?
+}
+
+pub fn run(mut m: mitosis.machine.Machine, want: Want, mut seen: std.bytes.Bytes) -> End
+    needs { std.tasks.Tasks, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { Failure } {
+    visited(mut m, want, mut seen, { => false })?
+}
+
+/// The same. When `want.stop` can be read, `visit` is called first, on another thread and without disturbing the processors.
+/// The machine only stops if that returns false.
+pub fn visited(mut m: mitosis.machine.Machine, want: Want, mut seen: std.bytes.Bytes, visit: () -> bool) -> End
+    needs { std.tasks.Tasks, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { Failure } {
+    let index = m.peers.len() + 1
+    if m.count == 1 { return drive_group(mut m,want,mut seen,visit)? }
+    if index == m.count {
+        m.resume_all() catch { e => fail refused(e) }
+        let end = drive_group(mut m,want,mut seen,visit)?
+        if end != .PoweredOff { m.pause_all() catch { e => fail refused(e) } }
+        return end
+    }
+    let root = m.root()
+    let a: [i32; 2] = [0,0]
+    let b: [i32; 2] = [0,0]
+    if mitosis.host.Libc.pipe(mut a) != 0 { fail Failure { text: "CPU command pipe" } }
+    if mitosis.host.Libc.pipe(mut b) != 0 {
+        let _ = mitosis.host.Libc.close(a[0])
+        let _ = mitosis.host.Libc.close(a[1])
+        fail Failure { text: "CPU event pipe" }
+    }
+    let r = a[0]
+    let w = b[1]
+    // Pool width counts cores. Each blocked guest needs its own carrier.
+    let result: Result<End, Failure> = scope(max_concurrency = 34) {
+        let done = std.sync.Atomic.new(false)
+        let task = fork { mitosis.machine.worker(root,index,r,w); done.store(true,.Release) }
+        let hello = mitosis.machine.receive(b[0]) catch { _e => [0u64,0,0,0] }
+        let end: Result<End, Failure> = try {
+            if hello[0] == 0 { fail Failure { text: "cannot create CPU $index" } }
+            m.peers.push(mitosis.machine.Peer { command: a[1], events: b[0], id: hello[1] })
+            visited(mut m,want,mut seen,visit)?
+        }
+        // Closing both directions also releases a worker part way through a frame.
+        let _ = mitosis.host.Libc.close(a[1])
+        let _ = mitosis.host.Libc.close(b[0])
+        if hello[0] != 0 {
+            let empty: [u64; 1] = [0]
+            while !done.load(.Acquire) {
+                mitosis.host.Cpu.kick(hello[1])
+                let _ = mitosis.host.Libc.poll(mut empty,0,2)
+            }
+        }
+        std.tasks.Task.join_ok(move task)
+        if hello[0] != 0 { let _ = try m.peers.pop() }
+        end
+    }
+    result?
+}

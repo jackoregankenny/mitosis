@@ -1,0 +1,58 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+host=$(uname -sm)
+dir=out
+case "$host" in
+  "Darwin arm64") ;;
+  "Linux x86_64") dir=out/linux-x86_64 ;;
+  "Linux aarch64") ;;
+  *) echo "Use Apple silicon or Linux on arm64 or x86-64" >&2; exit 1 ;;
+esac
+vm=$dir/mitosis
+[ "$host" != "Linux aarch64" ] || vm=out/linux-arm64/mitosis
+build() {
+  ./tools/bootstrap.sh
+  case "$host" in
+    Darwin*) ./guest/build.sh; ./tools/build.sh ;;
+    "Linux x86_64") ./tools/build-x86.sh; ./guest/build-x86.sh ;;
+    *) ./tools/build-linux.sh; ./guest/build.sh ;;
+  esac
+}
+if [ ! -x "$vm" ] || [ ! -f "$dir/initrd.gz" ]; then build >&2; fi
+freeze() { "$vm" freeze "$dir/vmlinuz" "$dir/initrd.gz" "$@"; }
+agent() {
+  if [ "$host" = "Darwin arm64" ] && [ ! -f out/.with-agent ]; then
+    ./tools/build-linux.sh >&2
+    ./guest/build.sh >&2
+    touch out/.with-agent
+  fi
+}
+case "${1:-}" in
+  run)
+    [ -d "$dir/snap" ] || freeze "$dir/snap"
+    exec "$vm" fork "$dir/snap" 1 "${2:-uname -s}" ;;
+  copy)
+    agent
+    exec python3 examples/copy.py "${2:-2}" "$vm" "$dir" ;;
+  save)
+    [ ! -e "$dir/saved" ] || { echo "Already saved in $dir/saved" >&2; exit 1; }
+    freeze "$dir/saved" --setup 'echo revision=42 > /tmp/note' --durable ;;
+  back) exec "$vm" fork "$dir/saved" 1 'cat /tmp/note' ;;
+  git)
+    [ "$host" = "Darwin arm64" ] || exit 1
+    [ -e out/git.disk ] || DISK=out/git.disk ./guest/disk.sh git
+    [ -d out/git.snap ] || freeze out/git.snap --disk out/git.disk
+    exec "$vm" fork out/git.snap 1 'git --version' ;;
+  serve) agent; exec "$vm" serve machines "$dir/vmlinuz" "$dir/initrd.gz" ;;
+  tools)
+    echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | "$vm" mcp machines |
+      python3 -c 'import json,sys; print(", ".join(t["name"] for t in json.load(sys.stdin)["result"]["tools"]))' ;;
+  mcp) exec "$vm" mcp machines ;;
+  fc)
+    sock=$(mktemp -d "$dir/fc.XXXXXX")/api.sock
+    echo "Firecracker API on $sock" >&2
+    trap 'command rm -f "$sock"; rmdir "${sock%/*}"' EXIT
+    "$vm" firecracker --api-sock "$sock" ;;
+  *) exec "$vm" "$@" ;;
+esac

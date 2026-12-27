@@ -1,0 +1,35 @@
+namespace mitosis.firecracker
+
+fn Vm.change_drive(mut vm: Vm, id: str, g: Given) needs { mitosis.host.Host } fails { Fault } {
+    if g.need("drive_id")? != id { fail fault("The id from the path does not match the id from the body!") }
+    let path = g.text("path_on_host")?
+    let limit = limiter(g, "rate_limiter")?
+    if vm.state == .NotStarted { fail fault(BEFORE) }
+
+    for i in 0..vm.drives.len() {
+        if vm.drives[i].drive_id != id { continue }
+        if limit.is_none() && path.is_none() { fail fault("Drive config error: Unable to patch the block device: Block: Running method expected different backend. Please verify the request arguments.") }
+        let d = vm.drives[i].clone()
+        if path is .Some(file) {
+            d.path_on_host = file.clone()
+            let fd = open_drive(d) catch { Fault { text } => {
+                vm.machines[0].failed_update(i)
+                let prefix = "Unable to create the virtio block device: "
+                let detail = if text.starts_with(prefix) { text[prefix.len()..].clone() } else { text.clone() }
+                fail fault("Drive config error: Unable to patch the block device: Block: $detail Please verify the request arguments.")
+            } }
+            let size = mitosis.host.Libc.seek(fd, 0, 2)
+            if size < 512 {
+                let _ = mitosis.host.Libc.close(fd)
+                fail fault("Drive backing file has no whole sectors.")
+            }
+            vm.machines[0].replace_disk(i, fd, size.to_u64())
+            let _ = mitosis.host.Libc.close(vm.files[i])
+            vm.files[i] = fd
+        }
+        if limit is .Some(c) { d.rate_limiter = .Some(vm.machines[0].change_disk_limit(i, c)) }
+        vm.drives[i] = d
+        return
+    }
+    fail fault("Drive config error: Unable to patch the block device: Failed perform action on device: Device not found Please verify the request arguments.")
+}

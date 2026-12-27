@@ -1,0 +1,385 @@
+/// The program inside each machine that carries out what the control API asks. Built for Linux: see guest/build.sh.
+/// It is the only part of Mitosis that the guest runs, and the host trusts nothing it says.
+namespace mitosis.agent
+
+pub shareable extern service Linux {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    fn bind(fd: i32, address: [u8]) -> i32 = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 = "listen"
+    fn accept(fd: i32, address: u64, size: u64, flags: i32) -> i32 = "accept4"
+    fn set_option(fd: i32, level: i32, name: i32, @ptr value: [i32], size: u32) -> i32 = "setsockopt"
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
+    fn fcntl(fd: i32, what: i32, ...arg: i32) -> i32 = "fcntl"
+    fn poll(@ptr mut fds: [u64], count: u64, timeout: i32) -> i32 = "poll"
+    fn read(fd: i32, mut buf: [u8]) -> i64 = "read"
+    fn write(fd: i32, buf: [u8]) -> i64 = "write"
+    fn close(fd: i32) -> i32 = "close"
+    fn pipe(@ptr mut fds: [i32], flags: i32) -> i32 = "pipe2"
+    fn dup2(from: i32, to: i32) -> i32 = "dup2"
+    fn unshare(flags: i32) -> i32 = "unshare"
+    fn openpty(@ptr mut master: [i32], @ptr mut slave: [i32], name: u64, term: u64, size: u64) -> i32 = "openpty"
+    fn control(fd: i32, what: u64, ...value: u64) -> i32 = "ioctl"
+    fn size(fd: i32, what: u64, ...@ptr value: [u8]) -> i32 = "ioctl"
+    fn fork() -> i32 = "fork"
+    fn exit(code: i32) = "_exit"
+    fn setsid() -> i32 = "setsid"
+    fn chdir(path: std.ffi.CStr) -> i32 = "chdir"
+    fn exec(file: u64, argv: u64, envp: u64) -> i32 = "execvpe"
+    fn wait(pid: i32, @ptr mut status: [i32], flags: i32) -> i32 = "waitpid"
+    fn kill(pid: i32, signal: i32) -> i32 = "kill"
+    fn signal(signal: i32, handler: u64) -> u64 = "signal"
+    fn process(number: i64, pid: i64, flags: i64) -> i64 = "syscall"
+    fn time(clock: i32, @ptr mut at: [i64]) -> i32 = "clock_gettime"
+    fn set_time(clock: i32, @ptr at: [i64]) -> i32 = "clock_settime"
+    fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "open"
+    fn mkdir(path: std.ffi.CStr, mode: u32) -> i32 = "mkdir"
+    fn chmod(fd: i32, mode: u32) -> i32 = "fchmod"
+    fn rename(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 = "rename"
+    fn unlink(path: std.ffi.CStr) -> i32 = "unlink"
+    fn pid() -> i32 = "getpid"
+    fn mmap(at: u64, size: u64, access: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+    fn copy_in(to: u64, from: [u8]) -> u64 = "memcpy"
+}
+
+priv const CLOEXEC: i32 = 0x80000
+priv const NONBLOCK: i32 = 0x800
+priv const KILL: i32 = 9
+priv const PIPE: i32 = 13
+priv const CHILD: i32 = 17
+priv const IN: u64 = 1
+priv const OUT: u64 = 4
+/// The other side will send nothing more, or is gone.
+priv const LOST: u64 = 0x2000 | 0x10 | 0x8
+/// Output that a program left in its pipes is read until they are empty, but not for ever: something it started may
+/// still be writing.
+priv const LEFTOVERS: u64 = 64
+
+priv struct Trouble { why: str }
+
+priv fn trouble(why: str) -> Trouble { Trouble { why: why.clone() } }
+
+/// Milliseconds since the machine started.
+priv fn now() -> i64 needs { Linux } {
+    let t: [i64; 2] = [0, 0]
+    let _ = Linux.time(1, mut t)
+    t[0] * 1000 + t[1] / 1_000_000
+}
+
+priv fn send(fd: i32, bytes: [u8]) -> bool needs { Linux } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = Linux.write(fd, bytes[at..])
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+priv fn say(fd: i32, kind: u8, body: [u8]) -> bool needs { Linux } {
+    let out = std.bytes.Bytes.new()
+    mitosis.wire.push(mut out, kind, body)
+    send(fd, out.view_of())
+}
+
+/// Waits for one frame. `.None` when the host has gone.
+priv fn hear(fd: i32, mut box: mitosis.wire.Inbox) -> Option<mitosis.wire.Frame> needs { Linux } {
+    let buf: [u8; 65536] = [0; 65536]
+    while true {
+        if box.next() is .Some(f) { return .Some(f) }
+        if box.broken { return .None }
+        let n = Linux.read(fd, mut buf)
+        if n <= 0 { return .None }
+        box.add(buf[..n.to_u64()])
+    }
+    .None
+}
+
+/// Lays out the strings and the two NULL-ended lists of pointers that execve wants. Returns where the lists are.
+priv fn arguments(e: mitosis.wire.Exec) -> (u64, u64, u64) needs { Linux } fails { Trouble } {
+    let text = std.bytes.Bytes.new()
+    let lists = std.bytes.Bytes.new()
+    let size: u64 = 8 << 20
+    let base = Linux.mmap(0, size, 3, 0x22, -1, 0)
+    if base == std.u64.MAX { fail trouble("out of memory") }
+    let strings = base + (4 << 20)
+    let env = e.env.clone()
+    // Only for names that are not there: of two equal ones BusyBox takes the first and bash the last.
+    for d in ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=dumb"] {
+        let name = d[..(d.find("=") ?? 0) + 1].clone()
+        let there = false
+        for s in e.env { if s.starts_with(name) { there = true } }
+        if !there { env.push(d.clone()) }
+    }
+    for list in [e.cmd.clone(), env] {
+        for s in list {
+            if s.contains("\0") { fail trouble("an argument contains a zero byte") }
+            lists.push_u64_le(strings + text.len())
+            text.push_str(s)
+            text.push_byte(0)
+        }
+        lists.push_u64_le(0)
+    }
+    if text.len() > (4 << 20) || lists.len() > (4 << 20) { fail trouble("too many arguments") }
+    let _ = Linux.copy_in(strings, text.view_of())
+    let _ = Linux.copy_in(base, lists.view_of())
+    (strings, base, base + (e.cmd.len() + 1) * 8)
+}
+
+priv fn pipes(count: u64) -> Vec<[i32; 2]> needs { Linux } fails { Trouble } {
+    let out: Vec<[i32; 2]> = []
+    for _i in 0..count {
+        let p: [i32; 2] = [0, 0]
+        if Linux.pipe(mut p, CLOEXEC) != 0 { fail trouble("cannot make a pipe") }
+        out.push(p)
+    }
+    out
+}
+
+/// Moves up to one buffer of a program's output into `out`. False at its end; `any` tells whether there was some.
+priv fn carry(fd: i32, kind: u8, mut out: std.bytes.Bytes, mut any: bool) -> bool needs { Linux } {
+    let buf: [u8; 65536] = [0; 65536]
+    let n = Linux.read(fd, mut buf)
+    any = n > 0
+    if n > 0 { mitosis.wire.push(mut out, kind, buf[..n.to_u64()]) }
+    n != 0
+}
+
+priv fn exec(conn: i32, mut box: mitosis.wire.Inbox, e: mitosis.wire.Exec) needs { Linux } fails { Trouble } {
+    if e.cmd.len() == 0 { fail trouble("cmd is empty") }
+    let (file, argv, envp) = arguments(e)?
+    let p = pipes(3)?
+    let pid = Linux.fork()
+    if pid < 0 { fail trouble("cannot start a process") }
+    if pid == 0 {
+        let _ = Linux.setsid()
+        let _ = Linux.dup2(p[0][0], 0)
+        let _ = Linux.dup2(p[1][1], 1)
+        let _ = Linux.dup2(p[2][1], 2)
+        let _ = Linux.signal(PIPE, 0)
+        enter_folder(e.cwd)
+        let _ = Linux.exec(file, argv, envp)
+        let _ = send(2, std.bytes.of_str("cannot run ${e.cmd[0]}\n"))
+        Linux.exit(127)
+    }
+    for fd in [p[0][0], p[1][1], p[2][1]] { let _ = Linux.close(fd) }
+    let input = p[0][1]
+    let output: [i32; 2] = [p[1][0], p[2][0]]
+    for fd in [conn, input, output[0], output[1]] { let _ = Linux.fcntl(fd, 4, NONBLOCK) }
+    // pidfd_open: readable once the program has ended, whoever still holds its output.
+    let ended = Linux.process(434, pid.to_i64(), 0).to_i32()
+    if ended < 0 {
+        let _ = Linux.kill(-pid, KILL)
+        let _ = Linux.kill(pid, KILL)
+        fail trouble("this kernel cannot report the end of a program: it needs Linux 5.3")
+    }
+    let deadline: i64 = if e.timeout_ms == 0 { 0 } else { now() + std.num.min(e.timeout_ms, 1 << 40).to_i64() }
+    let timed_out = false
+    let out = std.bytes.Bytes.new()
+    let sent: u64 = 0
+    let feed = std.bytes.Bytes.new()
+    let fed: u64 = 0
+    let input_ends = false
+    let done = false
+    let buf: [u8; 65536] = [0; 65536]
+    while true {
+        if sent == out.len() {
+            out.clear()
+            sent = 0
+            if done { return }
+        }
+        // Take in only what there is room for.
+        while fed == feed.len() && !input_ends && box.next() is .Some(f) {
+            feed.clear()
+            fed = 0
+            if f.kind == 'i' { feed.push_bytes(f.body) } else { input_ends = true }
+        }
+        if input_ends && fed == feed.len() && input >= 0 {
+            let _ = Linux.close(input)
+            input = -1
+        }
+        let quiet = out.len() == 0
+        let hungry = fed == feed.len() && !input_ends
+        let want: [u64; 5] = [
+            ask(conn, 0x2000 | (if hungry { IN } else { 0 }) | (if quiet { 0 } else { OUT }))
+            ask(if fed < feed.len() { input } else { -1 }, OUT)
+            ask(if quiet { output[0] } else { -1 }, IN)
+            ask(if quiet { output[1] } else { -1 }, IN)
+            ask(if quiet && !done { ended } else { -1 }, IN)
+        ]
+        let left = if deadline == 0 || timed_out { -1 } else { std.num.clamp(deadline - now(), 0, 1 << 30).to_i32() }
+        let _ = Linux.poll(mut want, 5, left)
+        if deadline != 0 && !timed_out && now() >= deadline {
+            timed_out = true
+            let _ = Linux.kill(-pid, KILL)
+        }
+        if want[0] >> 48 & IN != 0 && hungry {
+            let n = Linux.read(conn, mut buf)
+            if n > 0 { box.add(buf[..n.to_u64()]) }
+        }
+        if want[0] >> 48 & LOST != 0 || box.broken {
+            let _ = Linux.kill(-pid, KILL)
+            return
+        }
+        if want[0] >> 48 & OUT != 0 {
+            let n = Linux.write(conn, out.view_of()[sent..])
+            if n > 0 { sent += n.to_u64() }
+        }
+        if want[1] >> 48 != 0 {
+            let n = Linux.write(input, feed.view_of()[fed..])
+            // The program closed its input, so the rest has nowhere to go.
+            fed = if n > 0 { fed + n.to_u64() } else { feed.len() }
+        }
+        for i in 0..2u64 {
+            let any = false
+            if want[2 + i] >> 48 != 0 && !carry(output[i], if i == 0 { 'o' } else { 'e' }, mut out, mut any) {
+                let _ = Linux.close(output[i])
+                output[i] = -1
+            }
+        }
+        if want[4] >> 48 != 0 {
+            let status: [i32; 1] = [0]
+            let _ = Linux.wait(pid, mut status, 0)
+            for i in 0..2u64 {
+                let any = output[i] >= 0
+                for _n in 0..LEFTOVERS { if any && !carry(output[i], if i == 0 { 'o' } else { 'e' }, mut out, mut any) { break } }
+            }
+            let signal = (status[0] & 0x7f).to_u64()
+            let exit = mitosis.wire.Exit { code: if signal == 0 { ((status[0] >> 8) & 0xff).to_u64() } else { 128 + signal }, signal, timed_out }
+            mitosis.wire.push(mut out, 'x', std.bytes.of_str(std.json.encode(exit)))
+            done = true
+        }
+    }
+}
+
+/// struct pollfd. poll ignores a negative descriptor.
+priv fn ask(fd: i32, events: u64) -> u64 { if fd < 0 { 0xffff_ffff } else { fd.to_u64() | (events << 32) } }
+
+priv fn read_file(conn: i32, f: mitosis.wire.File) needs { Linux, std.mem.Arena } fails { Trouble } {
+    let path = std.ffi.CStr.from_str(f.path) catch { _e => fail trouble("bad path") }
+    let fd = Linux.open(path, CLOEXEC, 0)
+    if fd < 0 { fail trouble("cannot open ${f.path}") }
+    let buf: [u8; 65536] = [0; 65536]
+    while true {
+        let n = Linux.read(fd, mut buf)
+        if n < 0 { fail trouble("cannot read ${f.path}") }
+        if n == 0 { break }
+        if !say(conn, 'o', buf[..n.to_u64()]) { return }
+    }
+    let _ = say(conn, 'd', b"")
+}
+
+/// The file appears whole or not at all.
+priv fn write_file(conn: i32, mut box: mitosis.wire.Inbox, f: mitosis.wire.File) needs { Linux, std.mem.Arena } fails { Trouble } {
+    let path = std.ffi.CStr.from_str(f.path) catch { _e => fail trouble("bad path") }
+    for i in 1..f.path.len() {
+        if f.path.byte(i) == '/' {
+            let parent = std.ffi.CStr.from_str(f.path[..i]) catch { _e => fail trouble("bad path") }
+            let _ = Linux.mkdir(parent, 0o755)
+        }
+    }
+    let part = std.ffi.CStr.from_str("${f.path}.${Linux.pid()}.part") catch { _e => fail trouble("bad path") }
+    // O_WRONLY | O_CREAT | O_EXCL
+    let fd = Linux.open(part, CLOEXEC | 0xc1, 0o600)
+    if fd < 0 { fail trouble("cannot write ${f.path}") }
+    let whole = false
+    let ok = true
+    while ok && hear(conn, mut box) is .Some(i) {
+        if i.kind == 'i' { ok = send(fd, i.body) } else {
+            whole = true
+            break
+        }
+    }
+    if ok && whole { ok = Linux.chmod(fd, (f.mode & 0o7777).to_u32()) == 0 && Linux.rename(part, path) == 0 }
+    if !ok || !whole {
+        let _ = Linux.unlink(part)
+        fail trouble("cannot write ${f.path}")
+    }
+    let _ = say(conn, 'd', b"")
+}
+
+priv fn hello(conn: i32, h: mitosis.wire.Hello) needs { Linux } {
+    let t: [i64; 2] = [0, 0]
+    let _ = Linux.time(0, mut t)
+    let guest = t[0] * 1_000_000 + t[1] / 1000
+    let host = std.num.min(h.now_us, 1 << 60).to_i64()
+    if guest - host > 20_000 || host - guest > 20_000 { let _ = Linux.set_time(0, [host / 1_000_000, host % 1_000_000 * 1000]) }
+    let _ = say(conn, 'd', b"")
+}
+
+priv fn serve(conn: i32) needs { Guest } {
+    let box = mitosis.wire.Inbox.new()
+    let .Some(f) = hear(conn, mut box) else { return }
+    try {
+        let text = std.text.from_utf8_slice(f.body)?
+        provide { std.mem.Arena } {
+            match f.kind {
+                'h' => hello(conn, std.json.decode<mitosis.wire.Hello>(text)?)
+                'y' => terminal(conn, mut box, std.json.decode<mitosis.wire.Exec>(text)?)?
+                'x' => exec(conn, mut box, std.json.decode<mitosis.wire.Exec>(text)?)?
+                'r' => read_file(conn, std.json.decode<mitosis.wire.File>(text)?)?
+                'w' => write_file(conn, mut box, std.json.decode<mitosis.wire.File>(text)?)?
+                'n' => adopt(conn, std.json.decode<mitosis.wire.Adopt>(text)?)?
+                'p' => envd(conn)
+                't' => tunnel(conn, std.json.decode<mitosis.wire.Door>(text)?.port)?
+                _ => fail trouble("the agent does not know this request")
+            }
+        }
+    } catch {
+        Trouble { why } => { let _ = say(conn, 'f', std.bytes.of_str(why)) }
+        _ => { let _ = say(conn, 'f', b"the agent cannot read this request") }
+    }
+}
+
+/// Closing a connection with something unread in it resets it, and a reset can overtake the answer. So this says that
+/// nothing more will come, and reads on until the host has closed its side.
+priv fn part(conn: i32) needs { Linux } {
+    let _ = Linux.shutdown(conn, 1)
+    let _ = Linux.fcntl(conn, 4, 0)
+    let _ = Linux.set_option(conn, 1, 20, [10, 0, 0, 0], 16)
+    let buf: [u8; 65536] = [0; 65536]
+    while Linux.read(conn, mut buf) > 0 {}
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, mitosis.host.Libc, mitosis.linux.Kernel, mitosis.linux.ArmAbi, mitosis.linux.LinuxOs, Linux, Users } {
+        listen()
+    }
+}
+
+pub fn listen() -> u8 needs { Guest } {
+    let _ = Linux.signal(PIPE, 1)
+    // Finished connections need no one to wait for them.
+    let _ = Linux.signal(CHILD, 1)
+    let fd = Linux.socket(2, 1 | CLOEXEC, 0)
+    let _ = Linux.set_option(fd, 1, 2, [1], 4)
+    let address = std.bytes.Bytes.new()
+    address.push_u16_le(2)
+    address.push_u16_be(mitosis.wire.PORT)
+    address.push_u32_be(0)
+    address.push_u64_le(0)
+    if Linux.bind(fd, address.view_of()) != 0 || Linux.listen(fd, 128) != 0 { return 1 }
+    while true {
+        let conn = Linux.accept(fd, 0, 0, CLOEXEC)
+        if conn < 0 { continue }
+        let _ = Linux.set_option(conn, 6, 1, [1], 4)
+        if Linux.fork() == 0 {
+            let _ = Linux.signal(CHILD, 0)
+            let _ = Linux.close(fd)
+            serve(conn)
+            part(conn)
+            Linux.exit(0)
+        }
+        let _ = Linux.close(conn)
+    }
+    0
+}
+
+priv fn enter_folder(cwd: str) needs { Linux } {
+    provide { std.mem.Arena } {
+        let dir = std.ffi.CStr.from_str(if cwd == "" { "/root" } else { cwd }) catch { _e => c"/" }
+        if Linux.chdir(dir) != 0 {
+            let _ = send(2, std.bytes.of_str("there is no folder ${cwd}\n"))
+            Linux.exit(126)
+        }
+    }
+}

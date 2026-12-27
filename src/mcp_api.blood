@@ -1,0 +1,150 @@
+namespace mitosis.mcp
+
+priv fn error(text: str) -> mitosis.console.Failure { mitosis.console.Failure { text: text.clone() } }
+
+priv fn request(mut input: Input, dir: str, method: str, path: str, body: str) -> str needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    let .Some(fd) = mitosis.sock.connect_file("$dir/api.sock") else { fail error("Run mitosis serve $dir first. For a new folder add KERNEL INITRD.") }
+    defer { let _ = mitosis.host.Libc.close(fd) }
+    mitosis.sock.patient(fd, 120)
+    let head = "$method /v1/$path HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n"
+    if !mitosis.http.send(fd, std.bytes.of_str(head)) || !mitosis.http.send(fd, std.bytes.of_str(body)) { fail error("cannot send request") }
+    let buf: [u8; 16384] = [0; 16384]
+    let out = std.bytes.Bytes.new()
+    let status: u64 = 0
+    let response = mitosis.http.Body.none()
+    while true {
+        if path.ends_with("/exec") && !ready(mut input, fd, 120000)? { fail error("run timed out") }
+        let n = mitosis.host.Libc.read(fd, mut buf)
+        if n <= 0 { fail error("server stopped answering") }
+        if status == 0 {
+            out.push_bytes(buf[..n.to_u64()])
+            let .Some(a) = mitosis.http.parse_answer(out.view_of(), method) catch { _e => fail error("bad HTTP response") } else { continue }
+            status = a.status
+            response = a.body
+            out = std.bytes.Bytes.new()
+        } else { response.add(buf[..n.to_u64()]) }
+        while true {
+            match response.take() {
+                .Wait => break
+                .Bad => fail error("broken HTTP response")
+                .Piece { bytes } => {
+                    out.push_bytes(bytes)
+                    if out.len() > 32768 { return "${std.text.from_utf8_lossy(out.view_of()[..32768])}\n[truncated]" }
+                }
+                .End => {
+                    let s = std.text.from_utf8_lossy(out.view_of())
+                    if status >= 300 { fail error(s) }
+                    return if s == "" { "ok" } else { s }
+                }
+            }
+        }
+    }
+    ""
+}
+
+@derive(std.Json)
+priv struct Command {
+    cmd: Vec<str>
+    env: Vec<str>
+    cwd: str = ""
+    timeout_ms: u64 = 60000
+    output_bytes: u64 = 2500
+}
+
+@derive(std.Json)
+priv struct Args {
+    id: str = ""
+    from: str = "base"
+    command: str = ""
+    path: str = ""
+    text: Option<str> = .None
+    name: str = ""
+    count: u64 = 0
+    internet: bool = false
+    ttl_s: Option<u64> = .None
+    env: Vec<str> = []
+    action: str = ""
+}
+
+@derive(std.Json)
+priv struct Machine { id: str, internet: bool }
+@derive(std.Json)
+priv struct Machines { machines: Vec<Machine> }
+@derive(std.Json)
+priv struct Limits { machines: u64 = 8, ttl_s: u64 = 900, snapshots: u64 = 8 }
+
+priv fn env(dir: str, id: str) -> Vec<str> needs { std.sys.Fs } fails { mitosis.console.Failure } {
+    let path = "$dir/machines/$id/mcp.env"
+    if !(std.sys.Fs.exists(path) ?? false) { return [] }
+    let data = std.sys.Fs.read(path) catch { _e => fail error("cannot read environment") }
+    std.json.decode_bytes<Vec<str>>(data) catch { _e => fail error("bad environment") }
+}
+
+priv fn call(dir: str, tool: str, json: str, mut input: Input, mut sessions: Vec<Shell>) -> str
+    needs { std.sys.Fs, mitosis.host.Host } fails { mitosis.console.Failure } {
+    let a = std.json.decode<Args>(json) catch { _e => fail error("expected a JSON object with the tool's arguments") }
+    if tool == "list" { return request(mut input, dir, "GET", "machines", "")? }
+    let id = a.id.clone()
+    if tool != "make" && !mitosis.serve.good_name(id) { fail error("expected a machine id") }
+    let path = "machines/$id"
+    if (tool == "session" || tool == "run" || tool == "read" || tool == "write" || tool == "delete") && (std.sys.Fs.exists("$dir/$path/private") ?? true) {
+        fail error("MCP cannot access a private home")
+    }
+    if tool == "session" { return session(mut input, dir, a, mut sessions)? }
+    if tool == "delete" {
+        let r = request(mut input, dir, "DELETE", path, "")?
+        let _ = try session(mut input, dir, Args { id, action: "stop" }, mut sessions)
+        return r
+    }
+    if tool == "run" {
+        if a.command == "" { fail error("expected command") }
+        let e = Command { cmd: ["sh", "-c", a.command.clone()], env: env(dir, id)? }
+        return request(mut input, dir, "POST", "$path/exec", std.json.encode(e))?
+    }
+    if tool == "read" || tool == "write" {
+        if !a.path.starts_with("/") || a.path.contains("\0") { fail error("expected an absolute guest path") }
+        let b = std.bytes.Bytes.new()
+        for x in std.bytes.of_str(a.path) { b.push_byte('%'); b.push_hex(x.to_u64(), 2, .Lower) }
+        let q = b.to_str() catch { _e => fail error("bad path") }
+        let file = "$path/files?path=$q"
+        if tool == "read" { return request(mut input, dir, "GET", file, "")? }
+        let .Some(data) = a.text else { fail error("write needs text") }
+        return request(mut input, dir, "PUT", file, data)?
+    }
+    if tool != "save" && tool != "make" && tool != "fork" { fail error("unknown tool") }
+    if !(std.sys.Fs.exists("$dir/api.sock") ?? false) { fail error("Run mitosis serve $dir first. For a new folder add KERNEL INITRD.") }
+    let config = "$dir/mcp.json"
+    let l = Limits {}
+    if std.sys.Fs.exists(config) ?? false {
+        let bytes = std.sys.Fs.read(config) catch { _e => fail error("cannot read $config") }
+        l = std.json.decode_bytes<Limits>(bytes) catch { _e => fail error("bad $config") }
+    }
+    if tool == "save" {
+        if !mitosis.serve.good_name(a.name) { fail error("expected a snapshot name") }
+        return request(mut input, dir, "POST", "$path/snapshot", "{\"mcp\":true,\"name\":${std.json.encode(a.name)}}")?
+    }
+    let count = if tool == "make" { 1 } else { a.count }
+    let ttl = a.ttl_s ?? l.ttl_s
+    if ttl == 0 || ttl > l.ttl_s { fail error("ttl_s must be from 1 to ${l.ttl_s}") }
+    let internet = a.internet
+    let vars = a.env.clone()
+    if tool == "fork" {
+        vars = env(dir, id)?
+        let parent = request(mut input, dir, "GET", path, "")?
+        let machine = std.json.decode<Machine>(parent) catch { _e => fail error("cannot read parent") }
+        internet = machine.internet
+    }
+    for v in vars { if !v.contains("=") || v.starts_with("=") || v.contains("\0") { fail error("env needs KEY=value strings") } }
+    let body = "{\"mcp\":true,\"count\":$count,\"ttl_s\":$ttl,\"internet\":$internet,\"from\":${std.json.encode(a.from)}}"
+    let result = request(mut input, dir, "POST", if tool == "fork" { "$path/fork" } else { "machines" }, body) catch { e =>
+        fail error("${e.text} Snapshots stay on their host. Rebuild on the target host for a different CPU or hypervisor.")
+    }
+    let made = std.json.decode<Machines>(result) catch { _e => fail error("check list for new machines") }
+    if vars.len() > 0 {
+        for m in made.machines {
+            if !mitosis.serve.good_name(m.id) { fail error("invalid machine id") }
+            mitosis.outside.save("$dir/machines/${m.id}/mcp.env", std.bytes.of_str(std.json.encode(vars)))?
+        }
+    }
+    result
+}

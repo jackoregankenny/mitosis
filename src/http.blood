@@ -1,0 +1,537 @@
+/// Just enough HTTP/1.1: one request per connection, bodies and answers whole or in chunks.
+namespace mitosis.http
+
+priv const HEAD: u64 = 16384
+
+/// What tells where a message ends: its length, its last chunk, or the end of the connection.
+@derive(Copy, std.Eq)
+enum Span { Counted, Chunked, Open }
+
+/// Where the framing of a body in chunks is.
+@derive(Copy, std.Eq)
+enum Place { Size, Data, Gap, Trailer, End }
+
+/// The body of a message, taken out of the bytes of a connection as far as they have arrived.
+pub struct Body {
+    priv span: Span
+    priv place: Place
+    /// Bytes to come: of all, or of the current chunk.
+    priv left: u64
+    priv held: Vec<u8>
+    /// How much of `held` has been taken out.
+    priv from: u64
+    /// Bytes of trailers, which are dropped.
+    priv dropped: u64 = 0
+}
+
+pub enum Took {
+    Piece { bytes: Vec<u8> }
+    /// More has to arrive first.
+    Wait
+    End
+    Bad
+}
+
+priv fn body(span: Span, left: u64, move held: Vec<u8>) -> Body { Body { span, place: .Size, left, held: move held, from: 0 } }
+
+/// One that is over.
+pub fn Body.none() -> Body { body(.Counted, 0, []) }
+
+pub fn Body.chunked(b: Body) -> bool { b.span == .Chunked }
+
+pub fn Body.add(mut b: Body, bytes: [u8]) {
+    if b.from > 0 {
+        b.held = std.slice.to_vec(b.held[b.from..])
+        b.from = 0
+    }
+    b.held.append_copy(std.slice.to_vec(bytes))
+}
+
+/// What arrived after the end.
+pub fn Body.rest(mut b: Body) -> Vec<u8> {
+    let out = std.slice.to_vec(b.held[b.from..])
+    b.held.clear()
+    b.from = 0
+    out
+}
+
+/// The next piece. Never waits, and never gives more than the message has.
+pub fn Body.take(mut b: Body) -> Took {
+    let there = b.held.len() - b.from
+    if b.span != .Chunked {
+        if b.span == .Counted && b.left == 0 { return .End }
+        if there == 0 { return .Wait }
+        let n = if b.span == .Counted { std.num.min(there, b.left) } else { there }
+        if b.span == .Counted { b.left -= n }
+        return b.cut(n)
+    }
+    while true {
+        there = b.held.len() - b.from
+        if b.place == .End { return .End }
+        if b.place == .Data {
+            if there == 0 { return .Wait }
+            let n = std.num.min(there, b.left)
+            b.left -= n
+            if b.left == 0 { b.place = .Gap }
+            return b.cut(n)
+        }
+        let at = std.bytes.find(b.held, b.from, b.held.len(), b"\r\n")
+        if at >= b.held.len() { return if there > HEAD { .Bad } else { .Wait } }
+        let text = std.text.from_utf8_lossy(b.held[b.from..at])
+        b.dropped += at - b.from
+        b.from = at + 2
+        match b.place {
+            .Gap => {
+                if text != "" { return .Bad }
+                b.place = .Size
+            }
+            .Trailer => {
+                if text == "" { b.place = .End } else if b.dropped > HEAD { return .Bad }
+            }
+            _ => {
+                let .Some(n) = size(text.split(";")[0].trim()) else { return .Bad }
+                b.left = n
+                b.dropped = 0
+                b.place = if n == 0 { .Trailer } else { .Data }
+            }
+        }
+    }
+    .Bad
+}
+
+priv fn Body.cut(mut b: Body, n: u64) -> Took {
+    let bytes = std.slice.to_vec(b.held[b.from..b.from + n])
+    b.from += n
+    if b.from == b.held.len() {
+        b.held.clear()
+        b.from = 0
+    }
+    .Piece { bytes }
+}
+
+/// The size of a chunk: hexadecimal digits, and nothing that another reader might take differently.
+priv fn size(text: str) -> Option<u64> {
+    if text.len() == 0 || text.len() > 15 { return .None }
+    for i in 0..text.len() { let _ = hex(text.byte(i))? }
+    .Some(std.num.parse_u64_radix(text, 16) catch { _e => return .None })
+}
+
+/// A number of decimal digits, and nothing else.
+pub fn number(text: str) -> Option<u64> {
+    if text.len() == 0 || text.len() > 18 { return .None }
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return .None } }
+    .Some(std.num.parse_u64(text) catch { _e => return .None })
+}
+
+pub struct Request {
+    pub method: str
+    /// The path between its slashes, decoded.
+    pub path: Vec<str>
+    pub query: Map<str, str>
+    pub token: str
+    /// How long the body says it is. 0 for one in chunks.
+    pub length: u64
+    pub body: Body
+    /// Stop waiting for the body when this can be read or its other end is closed, or -1.
+    pub watch: i32 = -1
+    /// The client waits for permission to send the body.
+    pub expects: bool
+    /// By name, in small letters. Values of one that is repeated are joined by ", ".
+    pub headers: Map<str, str>
+    /// The head as it came, with its empty line.
+    pub raw: Vec<u8>
+}
+
+/// An answer that is an error.
+pub struct Wrong { pub status: u64, pub text: str }
+
+pub fn wrong(status: u64, text: str) -> Wrong { Wrong { status, text: text.clone() } }
+
+priv fn hex(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    let l = c | 32
+    if l >= 'a' && l <= 'f' { .Some(l - 'a' + 10) } else { .None }
+}
+
+/// Undoes percent encoding. `.None` if it is malformed.
+pub fn decode(text: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '%' {
+            if i + 2 >= text.len() { return .None }
+            out.push_byte(hex(text.byte(i + 1))? * 16 + hex(text.byte(i + 2))?)
+            i += 3
+        } else {
+            out.push_byte(text.byte(i))
+            i += 1
+        }
+    }
+    .Some(out.to_str() catch { _e => return .None })
+}
+
+/// Reads a head, which ends with the empty line.
+pub fn parse(head: [u8], move early: Vec<u8>) -> Request fails { Wrong } {
+    let text = std.text.from_utf8_slice(head) catch { _e => fail wrong(400, "the request is not text") }
+    let lines = text.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 || (first[2] != "HTTP/1.0" && first[2] != "HTTP/1.1") || !first[1].starts_with("/") { fail wrong(400, "this is not an HTTP/1.1 request") }
+    let mark = first[1].find("?") catch { _e => first[1].len() }
+    let path: Vec<str> = []
+    for p in first[1][1..mark].clone().split("/") {
+        let .Some(d) = decode(p) else { fail wrong(400, "bad path") }
+        path.push(d)
+    }
+    let query: Map<str, str> = Map.new()
+    if mark < first[1].len() {
+        for pair in first[1][mark + 1..].clone().split("&") {
+            let at = pair.find("=") catch { _e => pair.len() }
+            let .Some(k) = decode(pair[..at]) else { fail wrong(400, "bad query") }
+            let .Some(v) = decode(pair[std.num.min(at + 1, pair.len())..]) else { fail wrong(400, "bad query") }
+            query.insert(k, v)
+        }
+    }
+    let token = ""
+    let headers: Map<str, str> = Map.new()
+    for line in lines { if !plain(std.bytes.of_str(line)) { fail wrong(400, "a line of the head holds control characters") } }
+    for line in lines[1..] {
+        // A line that begins with a space would carry the one before on, and a space before the colon hides the name.
+        let at = line.find(":") catch { _e => fail wrong(400, "a line of the head is not a header") }
+        if !named(line[..at]) { fail wrong(400, "a line of the head is not a header") }
+        let value = line[at + 1..].trim()
+        let name = std.text.ascii_lower_str(line[..at].clone())
+        if name == "authorization" && value.starts_with("Bearer ") { token = value[7..].clone() }
+        headers.insert(name.clone(), if headers.lookup(name) is .Some(old) { "$old, $value" } else { value.clone() })
+    }
+    // These would mean something else to whoever takes the first, or the last.
+    if (headers.lookup("host") ?? "").contains(",") { fail wrong(400, "Host is repeated") }
+    let length: u64 = 0
+    let chunked = false
+    if headers.lookup("content-length") is .Some(v) {
+        let .Some(n) = number(v) else { fail wrong(400, "bad Content-Length") }
+        length = n
+    }
+    if headers.lookup("transfer-encoding") is .Some(v) {
+        if headers.lookup("content-length").is_some() { fail wrong(400, "both Content-Length and Transfer-Encoding") }
+        if std.text.ascii_lower_str(v.clone()) != "chunked" { fail wrong(501, "the only Transfer-Encoding is chunked") }
+        chunked = true
+    }
+    let expects = std.text.ascii_lower_str(headers.lookup("expect") ?? "") == "100-continue"
+    let r = Request { method: first[0].clone(), path, query, token, length, body: body(if chunked { .Chunked } else { .Counted }, length, move early), expects, headers, raw: std.slice.to_vec(head) }
+    r.raw.append_copy(b"\r\n\r\n")
+    r
+}
+
+/// Whether a line of a head holds nothing that another reader might take for its end.
+priv fn plain(line: [u8]) -> bool {
+    for c in line { if (c < 32 && c != '\t') || c == 127 { return false } }
+    true
+}
+
+pub fn protocol(value: str) -> bool {
+    let parts = value.split("/")
+    parts.len() > 0 && parts.len() <= 2 && named(parts[0]) && (parts.len() == 1 || named(parts[1]))
+}
+
+/// Whether this can name a header.
+priv fn named(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let l = c | 32
+        if !((l >= 'a' && l <= 'z') || (c >= '0' && c <= '9') || "!#$$%&'*+-.^_`|~".contains(name[i..i + 1])) { return false }
+    }
+    name.len() > 0
+}
+
+/// The query as forms send it: `+` stands for a space there.
+pub fn Request.form(r: Request) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let target = std.text.from_utf8_lossy(r.raw).split(" ")[1].clone()
+    let mark = target.find("?") catch { _e => return out }
+    for pair in target[mark + 1..].clone().split("&") {
+        let at = pair.find("=") catch { _e => pair.len() }
+        let k = decode(pair[..at].clone().replace("+", " ")) ?? ""
+        let v = decode(pair[std.num.min(at + 1, pair.len())..].clone().replace("+", " ")) ?? ""
+        if k != "" { out.insert(k, v) }
+    }
+    out
+}
+
+/// Reads one head from `fd`. `.None` if the client left.
+pub fn read(fd: i32) -> Option<Request> needs { mitosis.host.Host } fails { Wrong } {
+    let got = std.bytes.Bytes.new()
+    let buf: [u8; 4096] = [0; 4096]
+    let end = mitosis.host.Os.micros() + 10_000_000
+    while got.len() < HEAD {
+        let now = mitosis.host.Os.micros()
+        let fds: [u64; 1] = [fd.to_u64() | (1 << 32)]
+        if now >= end || mitosis.host.Libc.poll(mut fds, 1, ((end - now) / 1000).to_i32()) <= 0 {
+            // Browsers connect ahead of need. An answer to nothing would be taken for the answer to what they ask next.
+            if got.len() == 0 { return .None }
+            fail wrong(408, "the request's head did not arrive in time")
+        }
+        let n = mitosis.host.Libc.read(fd, mut buf)
+        if n <= 0 { return .None }
+        let from = std.num.max(got.len(), 3) - 3
+        got.push_bytes(buf[..n.to_u64()])
+        let all = got.view_of()
+        for i in from..all.len() {
+            if i + 4 <= all.len() && all[i..i + 4].eq(b"\r\n\r\n") {
+                return .Some(parse(all[..i], std.slice.to_vec(all[i + 4..]))?)
+            }
+        }
+    }
+    fail wrong(431, "the request's head is too long")
+}
+
+pub fn send(fd: i32, bytes: [u8]) -> bool needs { mitosis.host.Host } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = mitosis.host.Libc.write(fd, bytes[at..])
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+priv fn Request.readable(r: Request, fd: i32) -> bool needs { mitosis.host.Host } {
+    if r.watch < 0 { return true }
+    let fds: [u64; 2] = [fd.to_u64() | (1 << 32), r.watch.to_u64() | (1 << 32)]
+    mitosis.host.Libc.poll(mut fds, 2, 60_000) > 0 && fds[1] >> 48 == 0
+}
+
+/// Waits for more of the request. False if the client left.
+priv fn Request.fill(mut r: Request, fd: i32) -> bool needs { mitosis.host.Host } {
+    if r.expects && !send(fd, b"HTTP/1.1 100 Continue\r\n\r\n") { return false }
+    r.expects = false
+    if !r.readable(fd) { return false }
+    let buf: [u8; 65536] = [0; 65536]
+    let n = mitosis.host.Libc.read(fd, mut buf)
+    if n > 0 { r.body.add(buf[..n.to_u64()]) }
+    n > 0
+}
+
+/// The next piece of the body: empty at its end, `.None` if the client left too early or it is malformed.
+pub fn Request.more(mut r: Request, fd: i32) -> Option<Vec<u8>> needs { mitosis.host.Host } {
+    while true {
+        match r.body.take() {
+            .Piece { bytes } => return .Some(bytes)
+            .End => return .Some([])
+            .Bad => return .None
+            .Wait => if !r.fill(fd) { return .None }
+        }
+    }
+    .None
+}
+
+/// How a server's answer begins, laid out afresh, so that whoever reads it next sees the same message as we do.
+pub struct Answer {
+    pub upgrade: str
+    pub status: u64
+    /// Without `Connection`, and without the empty line.
+    pub head: Vec<u8>
+    pub body: Body
+}
+
+/// Reads the head of the answer to a request with this method, from a server that nobody trusts. `.None` until all of it is
+/// there. Servers that end lines with a bare line feed, or carry one on in the next, are understood.
+pub fn parse_answer(bytes: [u8], method: str) -> Option<Answer> fails { Wrong } {
+    let lines: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    let end: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] != '\n' { continue }
+        let line = std.slice.to_vec(bytes[from..if i > from && bytes[i - 1] == '\r' { i - 1 } else { i }])
+        from = i + 1
+        if line.len() == 0 {
+            end = from
+            break
+        }
+        if !plain(line) { fail wrong(502, "the head of the answer holds control characters") }
+        if lines.len() > 1 && (line[0] == ' ' || line[0] == '\t') { lines[lines.len() - 1].append_copy(line) } else { lines.push(line) }
+    }
+    if end == 0 {
+        if bytes.len() > 4 * HEAD { fail wrong(502, "the head of the answer is too long") }
+        return .None
+    }
+    let first = if lines.len() > 0 { std.text.from_utf8_lossy(lines[0]) } else { "" }
+    let status = if first.len() >= 12 && (first.starts_with("HTTP/1.0") || first.starts_with("HTTP/1.1")) && first.byte(8) == ' ' && (first.len() == 12 || first.byte(12) == ' ') { number(first[9..12]) ?? 0 } else { 0 }
+    if status < 100 || status > 599 { fail wrong(502, "the answer is not HTTP") }
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1")
+    out.push_bytes(lines[0][8..])
+    out.push_str("\r\n")
+    let length: Option<u64> = .None
+    let codings: Vec<str> = []
+    let gone: Vec<str> = ["connection", "keep-alive", "proxy-connection", "trailer", "content-length", "transfer-encoding", "upgrade", "te"]
+    let upgrade = ""
+    let agreed = false
+    for line in lines[1..] {
+        let at = std.bytes.find(line, 0, line.len(), b":")
+        if at == line.len() { continue }
+        let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(line[..at]))
+        if name == "connection" {
+            for option in std.text.ascii_lower_str(std.text.from_utf8_lossy(line[at + 1..])).split(",") {
+                if option.trim() == "upgrade" { agreed = true }
+                gone.push(option.trim().clone())
+            }
+        }
+        if status == 101 && name == "upgrade" {
+            let value = std.text.from_utf8_lossy(line[at + 1..]).trim().clone()
+            if upgrade != "" || !protocol(value) { fail wrong(502, "invalid protocol switch") }
+            upgrade = value
+        }
+    }
+    if !agreed { upgrade = "" }
+    for line in lines[1..] {
+        let at = std.bytes.find(line, 0, line.len(), b":")
+        let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(line[..at]))
+        // One that cannot be read is dropped: some servers do write such things.
+        if at == line.len() || !named(name) { continue }
+        let value = std.text.from_utf8_lossy(line[at + 1..]).trim().clone()
+        if name == "content-length" {
+            for v in value.split(",") {
+                let n = number(v.trim())
+                if n.is_none() || (length.is_some() && length != n) { fail wrong(502, "the answer has no clear length") }
+                length = n
+            }
+        }
+        if name == "transfer-encoding" { for v in value.split(",") { if v.trim() != "" { codings.push(std.text.ascii_lower_str(v.trim().clone())) } } }
+        if gone.contains(name) { continue }
+        out.push_bytes(line)
+        out.push_str("\r\n")
+    }
+    let chunks: u64 = 0
+    for c in codings { if c == "chunked" { chunks += 1 } }
+    if chunks > 1 || (chunks == 1 && codings[codings.len() - 1] != "chunked") { fail wrong(502, "the answer has no clear length") }
+    let bare = status < 200 || status == 204
+    let coding = ""
+    for c in codings { coding = if coding == "" { c.clone() } else { "$coding, $c" } }
+    if coding != "" && !bare { out.push_str("Transfer-Encoding: $coding\r\n") } else if !bare && length is .Some(n) { out.push_str("Content-Length: $n\r\n") }
+    let (span, left): (Span, u64) = if bare || status == 304 || method == "HEAD" { (.Counted, 0) } else if chunks == 1 { (.Chunked, 0) } else if codings.len() > 0 { (.Open, 0) } else if length is .Some(n) { (.Counted, n) } else { (.Open, 0) }
+    .Some(Answer { status, upgrade, head: out.into_vec(), body: body(span, left, std.slice.to_vec(bytes[end..])) })
+}
+
+/// Says that nothing more will come, and reads on until the client has closed its side, or for `ms` at a time and 10
+/// seconds in all: closing with something unread resets the connection, and a reset can overtake the answer.
+pub fn part(fd: i32, ms: i32) needs { mitosis.host.Host } {
+    let _ = mitosis.host.Libc.shutdown(fd, 1)
+    let end = mitosis.host.Os.micros() + 10_000_000
+    let buf: [u8; 65536] = [0; 65536]
+    while mitosis.host.Os.micros() < end && mitosis.console.ready(fd, ms) && mitosis.host.Libc.read(fd, mut buf) > 0 {}
+}
+
+priv fn reason(status: u64) -> str {
+    match status {
+        200 => "OK"
+        201 => "Created"
+        204 => "No Content"
+        400 => "Bad Request"
+        408 => "Request Timeout"
+        503 => "Service Unavailable"
+        401 => "Unauthorized"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        409 => "Conflict"
+        413 => "Content Too Large"
+        415 => "Unsupported Media Type"
+        431 => "Request Header Fields Too Large"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        _ => "Internal Server Error"
+    }
+}
+
+pub fn answer(fd: i32, status: u64, json: str) needs { mitosis.host.Host } { answer_with(fd, status, json, "") }
+
+/// `more` is further lines of the head, each with its end.
+pub fn answer_with(fd: i32, status: u64, json: str, more: str) needs { mitosis.host.Host } {
+    let kind = if json == "" { more.clone() } else { "Content-Type: application/json\r\n$more" }
+    let _ = send(fd, std.bytes.of_str("HTTP/1.1 $status ${reason(status)}\r\n${kind}Content-Length: ${json.len()}\r\nConnection: close\r\n\r\n$json"))
+}
+
+/// Begins an answer of unknown length. Without a last `chunk(fd, [])` the client knows that it is incomplete.
+pub fn begin(fd: i32, kind: str) -> bool needs { mitosis.host.Host } {
+    send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: $kind\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"))
+}
+
+pub fn chunk(fd: i32, bytes: [u8]) -> bool needs { mitosis.host.Host } {
+    let b = std.bytes.Bytes.new()
+    push_chunk(mut b, bytes)
+    send(fd, b.view_of())
+}
+
+/// Without `bytes`, the last one.
+pub fn push_chunk(mut b: std.bytes.Bytes, bytes: [u8]) {
+    b.push_hex(bytes.len(), 1, .Lower)
+    b.push_str("\r\n")
+    b.push_bytes(bytes)
+    b.push_str("\r\n")
+}
+
+test "requests are read as sent" {
+    let r = parse(b"PUT /v1/machines/a%20b/files?path=%2Ftmp%2Fx&mode=755 HTTP/1.1\r\nContent-LENGTH: 7\r\nAuthorization: Bearer abc\r\nExpect: 100-continue", b"xyz".to_vec())?
+    assert r.method == "PUT" && r.path.len() == 4 && r.path[2] == "a b" && r.query.get("path")? == "/tmp/x"
+    assert r.headers.get("content-length")? == "7" && r.raw[r.raw.len() - 4..].eq(b"\r\n\r\n")
+    assert r.length == 7 && r.token == "abc" && r.expects && r.body.held.len() == 3
+}
+
+test "forms write a space as +" {
+    let r = parse(b"GET /files?path=%2Fa+b%2Bc&x HTTP/1.1", [])?
+    assert r.form().get("path")? == "/a b+c" && r.query.get("path")? == "/a+b+c"
+}
+
+test "malformed requests are refused" {
+    for bad in ["", "GET", "GET / HTTP/2.0 x", "GET x HTTP/1.1", "GET /%zz HTTP/1.1", "GET /%4 HTTP/1.1", "GET /?a=%f HTTP/1.1",
+        "GET / HTTP/1.1\r\nContent-Length: -1", "GET / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1", "GET / HTTP/1.1\r\nTransfer-Encoding: gzip", "GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 1",
+        "GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked", "GET / HTTP/1.1\r\nContent-Length: +1", "GET / HTTP/1.1\r\nContent-Length: 1, 1",
+        "GET / HTTP/1.1\r\nContent-Length : 1", "GET / HTTP/1.1\r\nA: b\r\n c: d", "GET / HTTP/1.1\r\nA: b\nc: d", "GET / HTTP/1.1\r\nA: b\rc: d", "GET / HTTP/1.1\r\nA", "GET / HTTP/1.1\r\nHost: a\r\nhost: b"] {
+        let r = try parse(std.bytes.of_str(bad), [])
+        assert r is .Err(_)
+    }
+}
+
+/// Feeds `text` to `b` in pieces of `step` bytes, and returns what comes out, with "!" for Bad and "." for End.
+priv fn drained(mut b: Body, text: str, step: u64) -> str {
+    let out = ""
+    let at: u64 = 0
+    while true {
+        match b.take() {
+            .Piece { bytes } => { out.push(std.text.from_utf8_lossy(bytes)) }
+            .End => return "$out."
+            .Bad => return "$out!"
+            .Wait => {
+                if at == text.len() { return out }
+                let to = std.num.min(at + step, text.len())
+                b.add(std.bytes.of_str(text[at..to]))
+                at = to
+            }
+        }
+    }
+    out
+}
+
+test "a body ends where it says, however it arrives" {
+    for step in [1u64, 2, 3, 7, 1000] {
+        assert drained(mut body(.Counted, 5, []), "hello, and more", step) == "hello."
+        assert drained(mut body(.Counted, 50, []), "hello", step) == "hello"
+        assert drained(mut body(.Open, 0, []), "hello", step) == "hello"
+        assert drained(mut body(.Chunked, 0, []), "3\r\nabc\r\n00B;x=y\r\nhello world\r\n0\r\nA: b\r\n\r\nmore", step) == "abchello world."
+        for bad in ["g\r\n", "+3\r\nabc", "\r\n", "3 3\r\nabc", "0x3\r\nabc", "1111111111111111\r\n"] { assert drained(mut body(.Chunked, 0, []), bad, step) == "!" }
+        assert drained(mut body(.Chunked, 0, []), "3\r\nabcd\r\n0\r\n\r\n", step) == "abc!"
+    }
+}
+
+test "an answer is laid out afresh" {
+    let .Some(a) = parse_answer(b"HTTP/1.0 200 OK\nConnection: keep-alive\nX: a\n  b\nContent-Length: 2\n\nokHTTP/1.1 200 OK\r\n\r\n", "GET")? else { fail std.NotFound {} }
+    assert std.text.from_utf8_lossy(a.head) == "HTTP/1.1 200 OK\r\nX: a  b\r\nContent-Length: 2\r\n"
+    assert drained(mut a.body, "", 1) == "ok."
+    let none = parse_answer(b"HTTP/1.1 200 OK\r\nA: b\r\n", "GET")?
+    assert none is .None
+    for bad in ["SSH-2.0\n\n", "HTTP/1.1 2x0 OK\n\n", "HTTP/1.1 200 OK\nA: b\rc\n\n", "HTTP/1.1 200 OK\nContent-Length: 1\nContent-Length: 2\n\n", "HTTP/1.1 200 OK\nContent-Length: +1\n\n", "HTTP/1.1 200 OK\nTransfer-Encoding: chunked, gzip\n\n", "\n"] {
+        let r = try parse_answer(std.bytes.of_str(bad), "GET")
+        assert r is .Err(_)
+    }
+    let .Some(h) = parse_answer(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nforged", "HEAD")? else { fail std.NotFound {} }
+    assert drained(mut h.body, "", 1) == "."
+}

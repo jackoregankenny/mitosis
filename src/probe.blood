@@ -1,0 +1,58 @@
+namespace mitosis.probe
+pub shareable extern service Thread {
+    fn current() -> u64 = "pthread_self"
+    fn limit(@ptr mut n: [u32]) -> i32 = "hv_vm_get_max_vcpu_count"
+    fn destroy(id: u64) -> i32 = "hv_vcpu_destroy"
+}
+priv fn worker(r: i32, w: i32) -> u64 needs { Thread, mitosis.mac.Hv, mitosis.host.Libc } {
+    let tid = Thread.current()
+    let id: [u64; 1] = [0]
+    let exit: [u64; 1] = [0]
+    let status = mitosis.mac.Hv.vcpu_create(mut id, mut exit, 0)
+    let _ = mitosis.host.Libc.write(w, [if status == 0 { 1 } else { 0 }])
+    let b: [u8; 1] = [0]
+    let _ = mitosis.host.Libc.read(r, mut b)
+    if status != 0 || Thread.current() != tid || Thread.destroy(id[0]) != 0 { return 0 }
+    tid
+}
+priv fn probe() -> u8 needs { std.tasks.Tasks, std.sys.Stdio, Thread, mitosis.mac.Hv, mitosis.host.Libc } {
+    let limit: [u32; 1] = [0]
+    if Thread.limit(mut limit) != 0 { return 3 }
+    std.sys.Stdio.eprintln("framework limit ${limit[0]}")
+    let _ = mitosis.host.Libc.environment(c"BLOOD_THREADS",c"34",0)
+    std.sys.Stdio.eprintln("width ${std.tasks.Tasks.width()}")
+    if mitosis.mac.Hv.vm_create(0) != 0 { return 1 }
+    let a: [i32; 2] = [0,0]
+    let b: [i32; 2] = [0,0]
+    if mitosis.host.Libc.pipe(mut a) != 0 || mitosis.host.Libc.pipe(mut b) != 0 { return 2 }
+    let r = a[0]
+    let w = b[1]
+    scope {
+        let t0 = fork { worker(r,w) }
+        let t1 = fork { worker(r,w) }
+        let t2 = fork { worker(r,w) }
+        let t3 = fork { worker(r,w) }
+        let t4 = fork { worker(r,w) }
+        let t5 = fork { worker(r,w) }
+        let t6 = fork { worker(r,w) }
+        let t7 = fork { worker(r,w) }
+        for _ in 0..8 {
+            let msg: [u8; 1] = [0]
+            let _ = mitosis.host.Libc.read(b[0], mut msg)
+            std.sys.Stdio.eprintln("ready ${msg[0]}")
+        }
+        let _ = mitosis.host.Libc.write(a[1], b"12345678")
+        std.sys.Stdio.eprintln("thread ${std.tasks.Task.join_ok(move t0)}")
+        std.sys.Stdio.eprintln("thread ${std.tasks.Task.join_ok(move t1)}")
+        std.sys.Stdio.eprintln("thread ${std.tasks.Task.join_ok(move t2)}")
+        std.sys.Stdio.eprintln("thread ${std.tasks.Task.join_ok(move t3)}")
+        std.sys.Stdio.eprintln("thread ${std.tasks.Task.join_ok(move t4)}")
+        std.sys.Stdio.eprintln("thread ${std.tasks.Task.join_ok(move t5)}")
+        std.sys.Stdio.eprintln("thread ${std.tasks.Task.join_ok(move t6)}")
+        std.sys.Stdio.eprintln("thread ${std.tasks.Task.join_ok(move t7)}")
+    }
+    0
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Thread, mitosis.mac.Hv, mitosis.host.Libc } { probe() }
+}

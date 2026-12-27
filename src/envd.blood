@@ -1,0 +1,987 @@
+/// The part of the agent that answers E2B's clients: https://github.com/e2b-dev/E2B. Their protocol inside a sandbox is
+/// `envd`: Connect RPC with JSON for programs and folders, plain HTTP for the contents of files.
+///
+/// Each connection has a process, and so has each program that a client starts: its holder, which has the program's
+/// pipes and listens on a socket file. So programs live on when a client leaves, and in every copy of the machine.
+/// Whoever wants a program's output, or to give it input, connects to its holder and talks in the frames of
+/// `mitosis.wire`:
+///
+///   a             send me the output from now on         answer: (o | e)* then x Exit
+///   i, z          input, and its end                    answer: d, or f and why not
+///   k [signal]    ends it                               answer: d, or f if it has ended
+///
+/// Nothing here protects one user of the machine from another: any program in it can ask the agent.
+namespace mitosis.agent
+
+/// What only this part needs of the C library.
+pub shareable extern service Users {
+    fn set_user(id: u32) -> i32 = "setuid"
+    fn set_group(id: u32) -> i32 = "setgid"
+    fn set_groups(count: u64, @ptr ids: [u32]) -> i32 = "setgroups"
+    fn own(path: std.ffi.CStr, user: u32, group: u32) -> i32 = "lchown"
+    fn own_open(fd: i32, user: u32, group: u32) -> i32 = "fchown"
+    /// struct stat of 64-bit ARM, which is 16 words.
+    fn look(path: std.ffi.CStr, @ptr mut into: [u64]) -> i32 = "stat"
+    fn look_at_link(path: std.ffi.CStr, @ptr mut into: [u64]) -> i32 = "lstat"
+    fn connect(fd: i32, address: [u8]) -> i32 = "connect"
+    fn mount(what: std.ffi.CStr, at: std.ffi.CStr, kind: std.ffi.CStr, flags: u64, options: std.ffi.CStr) -> i32 = "mount"
+}
+
+bundle Guest = { mitosis.linux.Abi, Linux, Users, std.sys.Fs, mitosis.host.Libc, mitosis.host.Os }
+
+priv const TERM: i32 = 15
+/// Where holders listen: a file system of its own in memory, which programs cannot fill.
+priv const HOLDERS: str = "/run/mitosis"
+priv const BODY: u64 = 32 << 20
+/// A listener that is this far behind stops the program, like a full pipe would.
+priv const BEHIND: u64 = 1 << 20
+/// How long the end of a program is remembered, in milliseconds.
+priv const REMEMBERED: i64 = 30_000
+
+/// An error as Connect names it.
+priv struct Refusal { code: str, why: str }
+
+priv fn refuse(code: str, why: str) -> Refusal { Refusal { code: code.clone(), why: why.clone() } }
+
+@derive(std.Json)
+priv struct Said { code: str, message: str }
+
+@derive(std.Json)
+priv struct Program { cmd: str = "", args: Vec<str> = [], envs: Map<str, str> = Map.new(), cwd: str = "" }
+
+@derive(std.Json)
+priv struct StartAsk {
+    process: Program = Program {}
+    pty: Option<std.json.Value> = .None
+    tag: str = ""
+    stdin: bool = true
+}
+
+@derive(std.Json)
+priv struct Listed { config: Program, pid: u64, @std.Json(omit_empty) tag: str = "" }
+
+@derive(std.Json)
+priv struct Selector { pid: u64 = 0, tag: str = "" }
+
+@derive(std.Json)
+priv struct Input { stdin: Option<str> = .None }
+
+/// What the requests about one program hold, all together.
+@derive(std.Json)
+priv struct ProgramAsk { process: Selector = Selector {}, input: Input = Input {}, signal: str = "" }
+
+/// One message of StreamInput.
+@derive(std.Json)
+priv struct Piece { start: Option<ProgramAsk> = .None, data: Option<ProgramAsk> = .None }
+
+@derive(std.Json)
+priv struct PathAsk { path: str = "", depth: u64 = 1, source: str = "", destination: str = "" }
+
+@derive(std.Json)
+priv struct Entry {
+    name: str
+    @std.Json(rename: "type") kind: str
+    path: str
+    size: str
+    mode: u64
+    permissions: str
+    owner: str
+    group: str
+    @std.Json(rename: "modifiedTime") modified: str
+    @std.Json(rename: "symlinkTarget", omit_empty) target: str
+    @std.Json(rename: "isSymlink") link: bool
+}
+
+@derive(std.Json)
+priv struct Written { name: str, @std.Json(rename: "type") kind: str, path: str }
+
+priv struct Person { name: str, user: u32, group: u32, home: str, groups: Vec<u32> }
+
+/// What a path leads to.
+priv struct Looked { mode: u64, user: u64, group: u64, size: u64, seconds: i64, nanos: i64 }
+
+priv fn looked(path: str, through: bool) -> Option<Looked> needs { Users, mitosis.linux.Abi } {
+    let w: [u64; 18] = [0; 18]
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(path) catch { _e => return .None }
+        let r = if through { Users.look(p, mut w) } else { Users.look_at_link(p, mut w) }
+        if r != 0 { return .None }
+    }
+    if mitosis.linux.Abi.packed() {
+        return .Some(Looked { mode: w[3] & 0xffff_ffff, user: w[3] >> 32, group: w[4] & 0xffff_ffff, size: w[6], seconds: w[11].to_i64(), nanos: w[12].to_i64() })
+    }
+    .Some(Looked { mode: w[2] & 0xffff_ffff, user: w[3] & 0xffff_ffff, group: w[3] >> 32, size: w[6], seconds: w[11].to_i64(), nanos: w[12].to_i64() })
+}
+
+priv fn Looked.is_dir(l: Looked) -> bool { l.mode & 0o170000 == 0o040000 }
+priv fn Looked.is_file(l: Looked) -> bool { l.mode & 0o170000 == 0o100000 }
+priv fn Looked.is_link(l: Looked) -> bool { l.mode & 0o170000 == 0o120000 }
+
+/// The lines of a file like /etc/passwd, each in its fields.
+priv fn table(path: str) -> Vec<Vec<str>> needs { std.sys.Fs } {
+    let out: Vec<Vec<str>> = []
+    let none: Vec<u8> = []
+    for line in std.text.from_utf8_lossy(std.sys.Fs.read(path) catch { _e => none }).split("\n") {
+        let f = line.split(":")
+        if f.len() >= 4 { out.push(f) }
+    }
+    out
+}
+
+priv fn person(name: str) -> Person needs { std.sys.Fs } fails { Refusal } {
+    for f in table("/etc/passwd") {
+        if f[0] != name || f.len() < 6 { continue }
+        let group = (std.num.parse_u64(f[3]) ?? 65534).to_u32()
+        let groups: Vec<u32> = [group]
+        for g in table("/etc/group") {
+            for m in g[3].split(",") { if m == name { groups.push((std.num.parse_u64(g[2]) ?? 65534).to_u32()) } }
+        }
+        return Person { name: name.clone(), user: (std.num.parse_u64(f[2]) ?? 65534).to_u32(), group, home: f[5].clone(), groups }
+    }
+    fail refuse("unauthenticated", "there is no user $name")
+}
+
+/// Who a request speaks for: the name in `Authorization: Basic`, or `user`.
+priv fn speaker(r: mitosis.http.Request, named: str) -> Person needs { std.sys.Fs } fails { Refusal } {
+    if named != "" { return person(named)? }
+    let sent = r.headers.lookup("authorization") ?? ""
+    if !sent.starts_with("Basic ") { return person("user")? }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(sent[6..].trim()), .Standard) catch { _e => fail refuse("unauthenticated", "bad Authorization") }
+    let text = std.text.from_utf8_lossy(raw)
+    let at = text.find(":") catch { _e => text.len() }
+    person(if at == 0 { "user" } else { text[..at].clone() })?
+}
+
+/// Relative paths begin in the user's home, and so does `~`.
+priv fn place(path: str, p: Person) -> str fails { Refusal } {
+    if path.contains("\0") { fail refuse("invalid_argument", "a path cannot contain a zero byte") }
+    if path == "" || path == "~" { return p.home.clone() }
+    if path.starts_with("~/") { return std.path.normalize("${p.home}/${path[2..]}") }
+    if path.starts_with("~") { fail refuse("invalid_argument", "cannot expand user-specific home dir") }
+    std.path.normalize(if path.starts_with("/") { path.clone() } else { "${p.home}/$path" })
+}
+
+/// Makes the folder `path` and those above it that are missing, and gives them to `p`.
+priv fn folders(path: str, p: Person) needs { Guest } fails { Refusal } {
+    for i in 1..=path.len() {
+        if i < path.len() && path.byte(i) != '/' { continue }
+        let here = path[..i].clone()
+        if looked(here, true) is .Some(l) {
+            if !l.is_dir() { fail refuse("invalid_argument", "$here is not a directory") }
+            continue
+        }
+        provide { std.mem.Arena } {
+            let c = std.ffi.CStr.from_str(here) catch { _e => fail refuse("invalid_argument", "bad path") }
+            if Linux.mkdir(c, 0o755) != 0 { fail refuse("internal", "cannot make the directory $here") }
+            let _ = Users.own(c, p.user, p.group)
+        }
+    }
+}
+
+priv fn last_name(path: str) -> str { path[(path.rfind("/") catch { _e => return path.clone() }) + 1..].clone() }
+
+priv fn above(path: str) -> str { std.path.parent(path) catch { _e => "/" } }
+
+/// The mode as Go prints it, which is what E2B's clients get.
+priv fn letters(mode: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    match mode & 0o170000 {
+        0o040000 => out.push_byte('d')
+        0o120000 => out.push_byte('L')
+        0o060000 => out.push_byte('D')
+        0o020000 => out.push_byte('D')
+        0o010000 => out.push_byte('p')
+        0o140000 => out.push_byte('S')
+        _ => ()
+    }
+    if mode & 0o4000 != 0 { out.push_byte('u') }
+    if mode & 0o2000 != 0 { out.push_byte('g') }
+    if mode & 0o170000 == 0o020000 { out.push_byte('c') }
+    if mode & 0o1000 != 0 { out.push_byte('t') }
+    if out.len() == 0 { out.push_byte('-') }
+    for i in 0..9u64 { out.push_byte(if mode >> (8 - i) & 1 == 1 { b"rwx"[i % 3] } else { '-' }) }
+    out.to_str() catch { _e => "" }
+}
+
+priv struct Names { users: Vec<Vec<str>>, groups: Vec<Vec<str>> }
+
+priv fn names_of() -> Names needs { std.sys.Fs } { Names { users: table("/etc/passwd"), groups: table("/etc/group") } }
+
+priv fn name_in(rows: Vec<Vec<str>>, id: u64) -> str {
+    for r in rows { if r[2] == "$id" { return r[0].clone() } }
+    "$id"
+}
+
+/// What there is to say about the file at `path`. `shown` is how the client calls it.
+priv fn entry(path: str, shown: str, n: Names) -> Option<Entry> needs { Guest } {
+    let l = looked(path, false)?
+    let link = l.is_link()
+    let target = if link { std.sys.Fs.resolve(path) catch { _e => path.clone() } } else { "" }
+    let kind = "FILE_TYPE_UNSPECIFIED"
+    let mode: u64 = 0
+    if looked(path, true) is .Some(t) {
+        mode = t.mode & 0o777
+        if t.is_dir() { kind = "FILE_TYPE_DIRECTORY" } else if t.is_file() { kind = "FILE_TYPE_FILE" }
+    }
+    let modified = std.time.format_rfc3339(std.time.Timestamp { ns: l.seconds * 1_000_000_000 + l.nanos })
+    .Some(Entry {
+        name: last_name(shown), kind, path: shown.clone(), size: "${l.size}", mode, permissions: letters(l.mode)
+        owner: name_in(n.users, l.user), group: name_in(n.groups, l.group), modified, target, link
+    })
+}
+
+/// Everything in the folder `path`, `depth` levels down. Links are listed, not followed.
+priv fn walk(path: str, shown: str, depth: u64, n: Names, mut out: Vec<Entry>) needs { Guest } fails { Refusal } {
+    let all = std.sys.Fs.list(path) catch { _e => fail refuse("internal", "cannot read the directory $shown") }
+    let names: Vec<str> = []
+    for e in all { if e.name != "." && e.name != ".." { names.push(e.name.clone()) } }
+    names.sort()
+    for name in names {
+        let here = if path == "/" { "/$name" } else { "$path/$name" }
+        let as = if shown == "/" { "/$name" } else { "$shown/$name" }
+        // It may be gone by now.
+        let .Some(e) = entry(here, as, n) else { continue }
+        let deeper = depth > 1 && e.kind == "FILE_TYPE_DIRECTORY" && !e.link
+        out.push(e)
+        if deeper { walk(here, as, depth - 1, n, mut out)? }
+    }
+}
+
+/// One of the requests about the file system. Returns the JSON of its answer.
+priv fn filesystem(what: str, a: PathAsk, p: Person) -> str needs { Guest } fails { Refusal } {
+    let path = place(a.path, p)?
+    match what {
+        "Stat" => ()
+        "MakeDir" => {
+            if looked(path, true) is .Some(l) {
+                if l.is_dir() { fail refuse("already_exists", "directory already exists: $path") }
+                fail refuse("invalid_argument", "path already exists but it is not a directory: $path")
+            }
+            folders(path, p)?
+        }
+        "Move" => {
+            let from = place(a.source, p)?
+            path = place(a.destination, p)?
+            if looked(from, false) is .None { fail refuse("not_found", "source file not found: $from") }
+            folders(above(path), p)?
+            std.sys.Fs.rename(from, path) catch { _e => fail refuse("internal", "cannot rename $from to $path") }
+        }
+        "Remove" => {
+            if path == "/" { fail refuse("invalid_argument", "cannot remove /") }
+            let .Some(l) = looked(path, false) else { return "{}" }
+            if l.is_dir() { std.sys.Fs.remove_tree(path) catch { _e => fail refuse("internal", "cannot remove $path") } } else {
+                std.sys.Fs.remove(path) catch { _e => fail refuse("internal", "cannot remove $path") }
+            }
+            return "{}"
+        }
+        "ListDir" => {
+            let .Some(l) = looked(path, true) else { fail refuse("not_found", "directory not found: $path") }
+            if !l.is_dir() { fail refuse("invalid_argument", "path is not a directory: $path") }
+            let real = std.sys.Fs.resolve(path) catch { _e => path.clone() }
+            let all: Vec<Entry> = []
+            walk(real, path, std.num.max(a.depth, 1), names_of(), mut all)?
+            return "{\"entries\":${std.json.encode(all)}}"
+        }
+        _ => fail refuse("unimplemented", "Mitosis does not support filesystem.Filesystem/$what")
+    }
+    let .Some(e) = entry(path, path, names_of()) else { fail refuse("not_found", "file not found: $path") }
+    "{\"entry\":${std.json.encode(e)}}"
+}
+
+/// Opens a file to write, empty, together with the folders above it.
+priv fn fresh_file(path: str, p: Person) -> i32 needs { Guest } fails { Refusal } {
+    if looked(path, true) is .Some(l) { if l.is_dir() { fail refuse("invalid_argument", "path is a directory: $path") } }
+    folders(above(path), p)?
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) catch { _e => fail refuse("invalid_argument", "bad path") }
+        // O_WRONLY | O_CREAT | O_TRUNC
+        let fd = Linux.open(c, CLOEXEC | 0x241, 0o644)
+        if fd < 0 { fail refuse("internal", "cannot write $path") }
+        let _ = Users.own_open(fd, p.user, p.group)
+        fd
+    }
+}
+
+priv fn download(conn: i32, path: str) needs { Guest } fails { Refusal } {
+    let .Some(l) = looked(path, true) else { fail refuse("not_found", "path '$path' does not exist") }
+    if l.is_dir() { fail refuse("invalid_argument", "path '$path' is a directory") }
+    if !l.is_file() { fail refuse("invalid_argument", "path '$path' is not a regular file") }
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) catch { _e => fail refuse("invalid_argument", "bad path") }
+        let fd = Linux.open(c, CLOEXEC, 0)
+        if fd < 0 { fail refuse("internal", "cannot open $path") }
+        if !mitosis.http.begin(conn, "application/octet-stream") { return }
+        let buf: [u8; 65536] = [0; 65536]
+        while true {
+            let n = Linux.read(fd, mut buf)
+            // Without the last chunk the client knows that something is missing.
+            if n < 0 { return }
+            if n == 0 { break }
+            if !mitosis.http.chunk(conn, buf[..n.to_u64()]) { return }
+        }
+        let _ = mitosis.http.chunk(conn, [])
+    }
+}
+
+priv fn more_of(conn: i32, mut r: mitosis.http.Request) -> Vec<u8> needs { Guest } fails { Refusal } {
+    let .Some(piece) = r.more(conn) else { fail refuse("invalid_argument", "the request ended early") }
+    piece
+}
+
+priv fn put(fd: i32, bytes: [u8], path: str) needs { Guest } fails { Refusal } {
+    if !send(fd, bytes) { fail refuse("resource_exhausted", "cannot write $path: the disk may be full") }
+}
+
+/// `key="value"` in a header.
+priv fn quoted(line: str, key: str) -> Option<str> {
+    let at = line.find("$key=\"") catch { _e => return .None }
+    let from = at + key.len() + 2
+    let end = line.find_from("\"", from) catch { _e => return .None }
+    .Some(line[from..end].clone())
+}
+
+/// The files of a form, written as they arrive.
+priv fn form_files(conn: i32, mut r: mitosis.http.Request, boundary: str, named: str, p: Person) -> Vec<Written> needs { Guest } fails { Refusal } {
+    let out: Vec<Written> = []
+    let mark = "\r\n--$boundary"
+    let edge = std.bytes.of_str(mark)
+    let b = std.bytes.Bytes.new()
+    // The first boundary has no line before it.
+    b.push_str("\r\n")
+    let fd: i32 = -1
+    let path = ""
+    while true {
+        let at = std.bytes.find(b.view_of(), 0, b.len(), edge)
+        let found = at < b.len()
+        // The end of what is here may be the beginning of a boundary.
+        let sure = if found { at } else if b.len() >= edge.len() { b.len() - edge.len() + 1 } else { 0 }
+        if fd >= 0 && sure > 0 { put(fd, b.view_of()[..sure], path)? }
+        b.consume(sure)
+        if !found {
+            let piece = more_of(conn, mut r)?
+            if piece.len() == 0 { fail refuse("invalid_argument", "the form ended early") }
+            b.push_bytes(piece)
+            continue
+        }
+        b.consume(edge.len())
+        if fd >= 0 {
+            let _ = Linux.close(fd)
+            fd = -1
+        }
+        let end: u64 = 0
+        while true {
+            if b.len() >= 2 && b.view_of()[..2].eq(b"--") { break }
+            end = std.bytes.find(b.view_of(), 0, b.len(), b"\r\n\r\n")
+            if end < b.len() { break }
+            if b.len() > 16384 { fail refuse("invalid_argument", "bad form") }
+            let piece = more_of(conn, mut r)?
+            if piece.len() == 0 { fail refuse("invalid_argument", "the form ended early") }
+            b.push_bytes(piece)
+        }
+        if b.view_of()[..2].eq(b"--") { break }
+        let head = std.text.from_utf8_lossy(b.view_of()[..end])
+        b.consume(end + 4)
+        if quoted(head, " name") != .Some("file") { continue }
+        path = if named != "" { place(named, p)? } else {
+            let .Some(f) = quoted(head, "filename") else { fail refuse("invalid_argument", "a file of the form has no name") }
+            place(f, p)?
+        }
+        if named != "" && out.len() > 0 { fail refuse("invalid_argument", "several files cannot have one path") }
+        fd = fresh_file(path, p)?
+        out.push(Written { name: last_name(path), kind: "file", path: path.clone() })
+    }
+    while more_of(conn, mut r)?.len() > 0 {}
+    out
+}
+
+priv fn upload(conn: i32, mut r: mitosis.http.Request, path: str, p: Person) -> str needs { Guest } fails { Refusal } {
+    let coding = r.headers.lookup("content-encoding") ?? "identity"
+    if coding != "identity" { fail refuse("unimplemented", "Mitosis does not support uploads with Content-Encoding: $coding") }
+    for h in r.headers.keys() { if h.starts_with("x-metadata-") { fail refuse("unimplemented", "Mitosis does not support file metadata") } }
+    let kind = r.headers.lookup("content-type") ?? ""
+    if kind.starts_with("multipart/form-data") {
+        let at = kind.find("boundary=") catch { _e => fail refuse("invalid_argument", "the form has no boundary") }
+        let boundary = kind[at + 9..].clone().split(";")[0].clone().replace("\"", "").trim().clone()
+        return std.json.encode(form_files(conn, mut r, boundary, path, p)?)
+    }
+    if !kind.starts_with("application/octet-stream") { fail refuse("invalid_argument", "send multipart/form-data or application/octet-stream") }
+    if path == "" { fail refuse("invalid_argument", "say which file with ?path=") }
+    let to = place(path, p)?
+    let fd = fresh_file(to, p)?
+    while true {
+        let piece = more_of(conn, mut r)?
+        if piece.len() == 0 { break }
+        put(fd, piece, to)?
+    }
+    let _ = Linux.close(fd)
+    let all: Vec<Written> = [Written { name: last_name(to), kind: "file", path: to }]
+    std.json.encode(all)
+}
+
+priv fn holder_address(pid: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_le(1)
+    b.push_str("$HOLDERS/$pid.sock")
+    b.push_byte(0)
+    b.into_vec()
+}
+
+priv fn holder(pid: u64) -> Option<i32> needs { Linux, Users } {
+    let fd = Linux.socket(1, 1 | CLOEXEC, 0)
+    if Users.connect(fd, holder_address(pid)) == 0 { return .Some(fd) }
+    let _ = Linux.close(fd)
+    .None
+}
+
+/// Connected to a program's holder.
+priv struct Caller { fd: i32, box: mitosis.wire.Inbox, out: std.bytes.Bytes, sent: u64, listens: bool }
+
+/// Becomes the holder of a new program. `report` gets "ok PID", or "no" and why the program cannot run.
+priv fn hold(a: StartAsk, e: mitosis.wire.Exec, p: Person, report: i32) needs { Guest } fails { Trouble } {
+    let _ = Linux.setsid()
+    let _ = Linux.signal(CHILD, 0)
+    let (file, argv, envp) = arguments(e)?
+    let pipe = pipes(4)?
+    let pid = Linux.fork()
+    if pid < 0 { fail trouble("cannot start a process") }
+    if pid == 0 {
+        let _ = Linux.setsid()
+        provide { std.mem.Arena } {
+            let _ = Linux.dup2(if a.stdin { pipe[0][0] } else { Linux.open(c"/dev/null", 0, 0) }, 0)
+            let _ = Linux.dup2(pipe[1][1], 1)
+            let _ = Linux.dup2(pipe[2][1], 2)
+            let _ = Linux.signal(PIPE, 0)
+            let dir = std.ffi.CStr.from_str(e.cwd) catch { _e => c"/" }
+            let count = p.groups.len()
+            let ok = Users.set_groups(count, p.groups) == 0 && Users.set_group(p.group) == 0 && Users.set_user(p.user) == 0
+            let why = if !ok { "cannot become ${p.name}" } else if Linux.chdir(dir) != 0 { "cannot enter ${e.cwd}" } else {
+                let _ = Linux.exec(file, argv, envp)
+                "cannot run ${e.cmd[0]}"
+            }
+            let _ = send(pipe[3][1], std.bytes.of_str(why))
+        }
+        Linux.exit(127)
+    }
+    for fd in [pipe[0][0], pipe[1][1], pipe[2][1], pipe[3][1]] { let _ = Linux.close(fd) }
+    // This pipe closes when the program begins. If it does not, it says why.
+    let word: [u8; 512] = [0; 512]
+    let n = Linux.read(pipe[3][0], mut word)
+    let _ = Linux.close(pipe[3][0])
+    if n > 0 {
+        let _ = send(report, std.bytes.of_str("no ${std.text.from_utf8_lossy(word[..n.to_u64()])}"))
+        return
+    }
+    let sock = "$HOLDERS/$pid.sock"
+    let about = "$HOLDERS/$pid.json"
+    std.sys.Fs.remove(sock) catch { _e => () }
+    std.sys.Fs.remove(about) catch { _e => () }
+    let door = Linux.socket(1, 1 | CLOEXEC | NONBLOCK, 0)
+    let ended = Linux.process(434, pid.to_i64(), 0).to_i32()
+    let ready = Linux.bind(door, holder_address(pid.to_u64())) == 0 && Linux.listen(door, 128) == 0 && ended >= 0
+    if ready {
+        let text = std.json.encode(Listed { config: a.process.clone(), pid: pid.to_u64(), tag: a.tag.clone() })
+        std.sys.Fs.write(about, std.slice.to_vec(std.bytes.of_str(text))) catch { _e => { ready = false } }
+    }
+    if !ready {
+        let _ = Linux.kill(-pid, KILL)
+        fail trouble("cannot hold the program")
+    }
+    let _ = send(report, std.bytes.of_str("ok $pid"))
+    let _ = Linux.close(report)
+    let input = pipe[0][1]
+    let output: [i32; 2] = [pipe[1][0], pipe[2][0]]
+    for fd in [input, output[0], output[1]] { let _ = Linux.fcntl(fd, 4, NONBLOCK) }
+    if !a.stdin {
+        let _ = Linux.close(input)
+        input = -1
+    }
+    let begun = now()
+    let deadline: i64 = if e.timeout_ms == 0 { 0 } else { begun + std.num.min(e.timeout_ms, 1 << 40).to_i64() }
+    let timed_out = false
+    let callers: Vec<Caller> = []
+    let feed = std.bytes.Bytes.new()
+    let input_ends = false
+    let exit = ""
+    let until: i64 = 0
+    // The first output waits for whoever started the program.
+    let heard = false
+    let buf: [u8; 65536] = [0; 65536]
+    while true {
+        let t = now()
+        if !heard && t - begun > 5000 { heard = true }
+        let full = false
+        let owed = false
+        for c in callers {
+            if c.out.len() - c.sent > BEHIND { full = true }
+            if c.out.len() > c.sent { owed = true }
+        }
+        if exit != "" && !owed && t >= until { break }
+        if deadline != 0 && !timed_out && exit == "" && t >= deadline {
+            timed_out = true
+            let _ = Linux.kill(-pid, KILL)
+        }
+        let flows = heard && !full
+        let want: Vec<u64> = [
+            ask(door, IN)
+            ask(if flows { output[0] } else { -1 }, IN)
+            ask(if flows { output[1] } else { -1 }, IN)
+            ask(if heard && exit == "" { ended } else { -1 }, IN)
+            ask(if feed.len() > 0 { input } else { -1 }, OUT)
+        ]
+        for c in callers { want.push(ask(c.fd, (if feed.len() < BEHIND { IN } else { 0 }) | (if c.out.len() > c.sent { OUT } else { 0 }))) }
+        let next: i64 = 1 << 30
+        if !heard { next = std.num.min(next, begun + 5001 - t) }
+        if deadline != 0 && !timed_out && exit == "" { next = std.num.min(next, deadline - t) }
+        if exit != "" && until > t { next = std.num.min(next, until - t) }
+        let count = want.len()
+        let _ = Linux.poll(mut want, count, std.num.max(next, 0).to_i32())
+        // What the program says goes to all who listen, and to nobody if there is nobody.
+        let news = std.bytes.Bytes.new()
+        for i in 0..2u64 {
+            let any = false
+            if want[1 + i] >> 48 != 0 && !carry(output[i], if i == 0 { 'o' } else { 'e' }, mut news, mut any) {
+                let _ = Linux.close(output[i])
+                output[i] = -1
+            }
+        }
+        if want[3] >> 48 != 0 {
+            let status: [i32; 1] = [0]
+            let _ = Linux.wait(pid, mut status, 0)
+            for i in 0..2u64 {
+                let any = output[i] >= 0
+                for _n in 0..LEFTOVERS { if any && !carry(output[i], if i == 0 { 'o' } else { 'e' }, mut news, mut any) { break } }
+            }
+            let signal = (status[0] & 0x7f).to_u64()
+            exit = std.json.encode(mitosis.wire.Exit { code: ((status[0] >> 8) & 0xff).to_u64(), signal, timed_out })
+            until = now() + REMEMBERED
+            mitosis.wire.push(mut news, 'x', std.bytes.of_str(exit))
+            std.sys.Fs.remove(about) catch { _e => () }
+            // Something it started may still write, into nothing.
+            for i in 0..2u64 {
+                if output[i] >= 0 { let _ = Linux.close(output[i]) }
+                output[i] = -1
+            }
+            if input >= 0 { let _ = Linux.close(input) }
+            input = -1
+            feed.clear()
+        }
+        if want[4] >> 48 != 0 && input >= 0 {
+            let n = Linux.write(input, feed.view_of())
+            if n > 0 { feed.consume(n.to_u64()) } else {
+                // The program closed its input, so the rest has nowhere to go.
+                feed.clear()
+                input_ends = true
+            }
+        }
+        if news.len() > 0 { for c in mut callers { if c.listens { c.out.push_bytes(news.view_of()) } } }
+        let i: u64 = 0
+        for k in 5..count {
+            let got = want[k] >> 48
+            let gone = false
+            if got & OUT != 0 {
+                let n = Linux.write(callers[i].fd, callers[i].out.view_of()[callers[i].sent..])
+                if n > 0 { callers[i].sent += n.to_u64() }
+                if callers[i].sent == callers[i].out.len() {
+                    callers[i].out.clear()
+                    callers[i].sent = 0
+                }
+            }
+            if got & ~OUT != 0 {
+                let n = Linux.read(callers[i].fd, mut buf)
+                if n <= 0 { gone = true } else { callers[i].box.add(buf[..n.to_u64()]) }
+            }
+            while !gone && callers[i].box.next() is .Some(f) {
+                let no = ""
+                match f.kind {
+                    'a' => {
+                        callers[i].listens = true
+                        heard = true
+                        if exit != "" { mitosis.wire.push(mut callers[i].out, 'x', std.bytes.of_str(exit)) }
+                        continue
+                    }
+                    'i' | 'z' if exit != "" => { no = "the process has ended" }
+                    'i' | 'z' if input < 0 || input_ends => { no = "stdin is closed, or was not enabled when the process was started" }
+                    'i' => feed.push_bytes(f.body)
+                    'z' => { input_ends = true }
+                    'k' if exit != "" => { no = "the process has ended" }
+                    'k' if f.body.len() == 1 => { let _ = Linux.kill(-pid, f.body[0].to_i32()) }
+                    _ => { no = "unknown request" }
+                }
+                mitosis.wire.push(mut callers[i].out, if no == "" { 'd' } else { 'f' }, std.bytes.of_str(no))
+            }
+            if gone || callers[i].box.broken {
+                let _ = Linux.close(callers[i].fd)
+                let _ = try callers.remove(i)
+            } else { i += 1 }
+        }
+        if input_ends && feed.len() == 0 && input >= 0 {
+            let _ = Linux.close(input)
+            input = -1
+        }
+        if want[0] >> 48 != 0 {
+            let fd = Linux.accept(door, 0, 0, CLOEXEC | NONBLOCK)
+            if fd >= 0 { callers.push(Caller { fd, box: mitosis.wire.Inbox.new(), out: std.bytes.Bytes.new(), sent: 0, listens: false }) }
+        }
+    }
+    std.sys.Fs.remove(sock) catch { _e => () }
+}
+
+/// One message of a stream, or with `flag` 2 its end.
+priv fn message(conn: i32, flag: u8, json: str) -> bool needs { Guest } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(flag)
+    b.push_u32_be(json.len().to_u32())
+    b.push_str(json)
+    mitosis.http.chunk(conn, b.view_of())
+}
+
+priv fn event(conn: i32, json: str) -> bool needs { Guest } { message(conn, 0, "{\"event\":{$json}}") }
+
+/// The end of a program as Go words it.
+priv fn end_of(x: mitosis.wire.Exit) -> str {
+    let status = if x.signal == 0 { "exit status ${x.code}" } else {
+        "signal: ${match x.signal { 1 => "hangup", 2 => "interrupt", 6 => "aborted", 9 => "killed", 11 => "segmentation fault", 13 => "broken pipe", 15 => "terminated", _ => "signal ${x.signal}" }}"
+    }
+    let code = if x.signal == 0 { "${x.code}" } else { "-1" }
+    let error = if x.code == 0 && x.signal == 0 { "" } else { ",\"error\":\"$status\"" }
+    "\"end\":{\"exitCode\":$code,\"exited\":${x.signal == 0},\"status\":\"$status\"$error}"
+}
+
+/// Streams what a program says until it ends or the client leaves. It lives on in the second case.
+priv fn follow(conn: i32, pid: u64, ping_ms: i32) needs { Guest } fails { Refusal } {
+    let .Some(fd) = holder(pid) else { fail refuse("not_found", "process with pid $pid not found") }
+    let _ = say(fd, 'a', b"")
+    if !mitosis.http.begin(conn, "application/connect+json") || !event(conn, "\"start\":{\"pid\":$pid}") { return }
+    let box = mitosis.wire.Inbox.new()
+    let buf: [u8; 65536] = [0; 65536]
+    while true {
+        while box.next() is .Some(f) {
+            if f.kind == 'x' {
+                let x = std.json.decode_bytes<mitosis.wire.Exit>(f.body) catch { _e => return }
+                if x.timed_out {
+                    let _ = message(conn, 2, "{\"error\":{\"code\":\"deadline_exceeded\",\"message\":\"the process ran longer than its timeout, and was ended\"}}")
+                } else {
+                    let _ = event(conn, end_of(x)) && message(conn, 2, "{}")
+                }
+                let _ = mitosis.http.chunk(conn, [])
+                return
+            }
+            let data = std.enc.base64_str(f.body, .Standard)
+            if !event(conn, "\"data\":{\"${if f.kind == 'o' { "stdout" } else { "stderr" }}\":\"$data\"}") { return }
+        }
+        let want: [u64; 2] = [ask(fd, IN), ask(conn, IN | 0x2000)]
+        if Linux.poll(mut want, 2, ping_ms) == 0 && !event(conn, "\"keepalive\":{}") { return }
+        if want[1] >> 48 != 0 && Linux.read(conn, mut buf) <= 0 { return }
+        if want[0] >> 48 != 0 {
+            let n = Linux.read(fd, mut buf)
+            if n <= 0 { return }
+            box.add(buf[..n.to_u64()])
+        }
+    }
+}
+
+priv fn running() -> Vec<Listed> needs { Guest } {
+    let out: Vec<Listed> = []
+    let none: Vec<std.sys.DirEntry> = []
+    for f in std.sys.Fs.list(HOLDERS) catch { _e => none } {
+        if !f.name.ends_with(".json") { continue }
+        let bytes = std.sys.Fs.read("$HOLDERS/${f.name}") catch { _e => continue }
+        let l = std.json.decode_bytes<Listed>(bytes) catch { _e => continue }
+        let .Some(fd) = holder(l.pid) else { continue }
+        let _ = Linux.close(fd)
+        out.push(l)
+    }
+    out
+}
+
+priv fn chosen(s: Selector) -> u64 needs { Guest } fails { Refusal } {
+    if s.pid != 0 { return s.pid }
+    if s.tag == "" { fail refuse("invalid_argument", "say which process") }
+    for l in running() { if l.tag == s.tag { return l.pid } }
+    fail refuse("not_found", "process with tag ${s.tag} not found")
+}
+
+/// Tells a program's holder one thing.
+priv fn tell_holder(pid: u64, kind: u8, body: [u8]) needs { Guest } fails { Refusal } {
+    let .Some(fd) = holder(pid) else { fail refuse("not_found", "process with pid $pid not found") }
+    defer { let _ = Linux.close(fd) }
+    let at: u64 = 0
+    while true {
+        let n = std.num.min(body.len() - at, 65536)
+        let box = mitosis.wire.Inbox.new()
+        let _ = say(fd, kind, body[at..at + n])
+        let .Some(f) = hear(fd, mut box) else { fail refuse("not_found", "process with pid $pid not found") }
+        if f.kind != 'd' { fail refuse(if kind == 'k' { "not_found" } else { "failed_precondition" }, std.text.from_utf8_lossy(f.body)) }
+        at += n
+        if at >= body.len() { return }
+    }
+}
+
+/// Starts a program in the background and returns its number.
+priv fn launch(conn: i32, a: StartAsk, p: Person, timeout_ms: u64) -> u64 needs { Guest } fails { Refusal } {
+    if a.pty is .Some(_) { fail refuse("unimplemented", "Mitosis does not support terminals (PTY)") }
+    if a.process.cmd == "" { fail refuse("invalid_argument", "cmd is empty") }
+    let cwd = place(if a.process.cwd == "" { std.sys.Fs.read_text("$HOLDERS/cwd") catch { _e => "" } } else { a.process.cwd.clone() }, p)?
+    let there = if looked(cwd, true) is .Some(l) { l.is_dir() } else { false }
+    if !there { fail refuse("invalid_argument", "cwd '$cwd' does not exist") }
+    // Later ones win.
+    let env: Map<str, str> = Map.new()
+    env.insert("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    env.insert("HOME", p.home.clone())
+    env.insert("USER", p.name.clone())
+    env.insert("LOGNAME", p.name.clone())
+    for (k, v) in settings().entries() { env.insert(k.clone(), v.clone()) }
+    for (k, v) in a.process.envs.entries() { env.insert(k.clone(), v.clone()) }
+    let list: Vec<str> = []
+    for (k, v) in env.entries() { list.push("$k=$v") }
+    // The clients ask for bash unless told otherwise, and Alpine has none. BusyBox takes the same options.
+    let file = if a.process.cmd == "/bin/bash" && looked("/bin/bash", true) is .None { "/bin/sh" } else { a.process.cmd.clone() }
+    let cmd: Vec<str> = [file]
+    for x in a.process.args { cmd.push(x.clone()) }
+    let e = mitosis.wire.Exec { cmd, env: list, cwd, timeout_ms }
+    let report = pipes(1) catch { t => fail refuse("internal", t.why) }
+    let pid = Linux.fork()
+    if pid < 0 { fail refuse("resource_exhausted", "cannot start a process") }
+    if pid == 0 {
+        // The client must not have to wait for this process.
+        let _ = Linux.close(conn)
+        let _ = Linux.close(report[0][0])
+        try { hold(a, e, p, report[0][1])? } catch { Trouble { why } => { let _ = send(report[0][1], std.bytes.of_str(why)) } }
+        Linux.exit(0)
+    }
+    let _ = Linux.close(report[0][1])
+    let word: [u8; 512] = [0; 512]
+    let n = Linux.read(report[0][0], mut word)
+    let _ = Linux.close(report[0][0])
+    let text = if n > 0 { std.text.from_utf8_lossy(word[..n.to_u64()]) } else { "the process could not be started" }
+    if text.starts_with("no ") { fail refuse("invalid_argument", text[3..].clone()) }
+    if !text.starts_with("ok ") { fail refuse("internal", text) }
+    std.num.parse_u64(text[3..]) ?? 0
+}
+
+/// The environment that every program gets.
+priv fn settings() -> Map<str, str> needs { std.sys.Fs } {
+    let none: Map<str, str> = Map.new()
+    let bytes = std.sys.Fs.read("$HOLDERS/env") catch { _e => return none }
+    std.json.decode_bytes<Map<str, str>>(bytes) catch { _e => none }
+}
+
+priv fn append(path: str, line: str) needs { Guest } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) catch { _e => return }
+        let fd = Linux.open(c, CLOEXEC | 0x401, 0)
+        let _ = send(fd, std.bytes.of_str(line))
+        let _ = Linux.close(fd)
+    }
+}
+
+/// Makes the machine a sandbox: gives it the user that E2B's clients expect, and an environment.
+priv fn adopt(conn: i32, a: mitosis.wire.Adopt) needs { Guest } fails { Trouble } {
+    // A copy, or a machine from a sandbox's snapshot, has it already.
+    if looked("$HOLDERS/env", true) is .None {
+        let _ = Linux.mkdir(c"/run", 0o755)
+        let _ = Linux.mkdir(c"/run/mitosis", 0o755)
+        if Users.mount(c"mitosis", c"/run/mitosis", c"tmpfs", 6, c"size=16m,mode=700") != 0 { fail trouble("cannot make $HOLDERS") }
+    }
+    let known = false
+    for f in table("/etc/passwd") { if f[0] == "user" { known = true } }
+    if !known {
+        append("/etc/passwd", "user:x:1000:1000::/home/user:/bin/sh\n")
+        append("/etc/group", "user:x:1000:\n")
+        append("/etc/shadow", "user:!::0:::::\n")
+    }
+    let p = person("user") catch { r => fail trouble(r.why) }
+    folders(p.home, p) catch { r => fail trouble(r.why) }
+    let env = settings()
+    for (k, v) in a.env.entries() { env.insert(k.clone(), v.clone()) }
+    std.sys.Fs.write("$HOLDERS/env", std.slice.to_vec(std.bytes.of_str(std.json.encode(env)))) catch { _e => fail trouble("cannot store the environment") }
+    std.sys.Fs.write("$HOLDERS/cwd", std.slice.to_vec(std.bytes.of_str(a.cwd))) catch { _e => fail trouble("cannot store the folder") }
+    let _ = say(conn, 'd', b"")
+}
+
+priv fn json_body<T: std.Json>(conn: i32, mut r: mitosis.http.Request) -> T needs { Guest } fails { Refusal } {
+    let kind = r.headers.lookup("content-type") ?? ""
+    let stream = kind.starts_with("application/connect+json")
+    if !stream && !kind.starts_with("application/json") { fail refuse("unimplemented", "Mitosis speaks Connect with JSON only, not $kind") }
+    if r.length > BODY { fail refuse("resource_exhausted", "the request is too large") }
+    let all = std.bytes.Bytes.new()
+    while true {
+        let piece = more_of(conn, mut r)?
+        if piece.len() == 0 { break }
+        if all.len() + piece.len() > BODY { fail refuse("resource_exhausted", "the request is too large") }
+        all.push_bytes(piece)
+    }
+    if stream {
+        if all.len() < 5 || all.byte(0) != 0 { fail refuse("unimplemented", "Mitosis does not support compressed messages") }
+        all.consume(5)
+    }
+    std.json.decode_bytes<T>(all.view_of()) catch { e => fail refuse("invalid_argument", "bad JSON: ${std.json.Bad.format_in(e, all.view_of())}") }
+}
+
+priv fn give(pid: u64, i: Input) needs { Guest } fails { Refusal } {
+    let .Some(text) = i.stdin else { fail refuse("unimplemented", "Mitosis does not support terminals (PTY)") }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) catch { _e => fail refuse("invalid_argument", "the input is not base64") }
+    tell_holder(pid, 'i', bytes)?
+}
+
+/// StreamInput: says which program first, and then what it gets, as it comes.
+priv fn give_all(conn: i32, mut r: mitosis.http.Request) needs { Guest } fails { Refusal } {
+    let b = std.bytes.Bytes.new()
+    let pid: u64 = 0
+    while true {
+        while b.len() >= 5 {
+            let head = std.bytes.Reader.new(b.view_of()[1..5])
+            let len = (head.u32_be() ?? 0).to_u64()
+            if b.byte(0) != 0 || len > BODY { fail refuse("unimplemented", "Mitosis does not support compressed or huge messages") }
+            if b.len() < 5 + len { break }
+            let m = std.json.decode_bytes<Piece>(b.view_of()[5..5 + len]) catch { _e => fail refuse("invalid_argument", "bad JSON") }
+            b.consume(5 + len)
+            if m.start is .Some(s) { pid = chosen(s.process)? }
+            if m.data is .Some(d) {
+                if pid == 0 { fail refuse("invalid_argument", "say which process first") }
+                give(pid, d.input)?
+            }
+        }
+        let piece = more_of(conn, mut r)?
+        if piece.len() == 0 { break }
+        b.push_bytes(piece)
+    }
+    if b.len() > 0 { fail refuse("invalid_argument", "the request ended early") }
+}
+
+/// The requests about programs that answer once.
+priv fn process(conn: i32, what: str, mut r: mitosis.http.Request) -> str needs { Guest } fails { Refusal } {
+    if what == "List" { return "{\"processes\":${std.json.encode(running())}}" }
+    if what != "SendInput" && what != "CloseStdin" && what != "SendSignal" { fail refuse("unimplemented", "Mitosis does not support process.Process/$what") }
+    let a = json_body<ProgramAsk>(conn, mut r)?
+    let pid = chosen(a.process)?
+    match what {
+        "SendInput" => give(pid, a.input)?
+        "CloseStdin" => tell_holder(pid, 'z', [])?
+        _ => {
+            let signal = if a.signal == "SIGNAL_SIGKILL" { KILL } else if a.signal == "SIGNAL_SIGTERM" { TERM } else { fail refuse("unimplemented", "invalid signal: ${a.signal}") }
+            tell_holder(pid, 'k', [signal.to_u8()])?
+        }
+    }
+    "{}"
+}
+
+/// Start, Connect and StreamInput, whose answers are streams, and so are their errors.
+priv fn stream(conn: i32, what: str, mut r: mitosis.http.Request) needs { Guest } {
+    try {
+        if what == "StreamInput" {
+            give_all(conn, mut r)?
+            let _ = mitosis.http.begin(conn, "application/connect+json") && message(conn, 0, "{}") && message(conn, 2, "{}") && mitosis.http.chunk(conn, [])
+            return
+        }
+        let ping = std.num.clamp(std.num.parse_u64(r.headers.lookup("keepalive-ping-interval") ?? "") ?? 90, 1, 3600)
+        let pid = if what == "Start" {
+            let p = speaker(r, "")?
+            let ms = std.num.parse_u64(r.headers.lookup("connect-timeout-ms") ?? "0") catch { _e => fail refuse("invalid_argument", "bad Connect-Timeout-Ms") }
+            launch(conn, json_body<StartAsk>(conn, mut r)?, p, ms)?
+        } else { chosen(json_body<ProgramAsk>(conn, mut r)?.process)? }
+        follow(conn, pid, (ping * 1000).to_i32())?
+    } catch { Refusal { code, why } => {
+        let _ = mitosis.http.begin(conn, "application/connect+json") && message(conn, 2, "{\"error\":${std.json.encode(Said { code, message: why })}}") && mitosis.http.chunk(conn, [])
+    } }
+}
+
+priv fn status_of(code: str) -> u64 {
+    match code {
+        "invalid_argument" | "failed_precondition" => 400
+        "unauthenticated" => 401
+        "not_found" => 404
+        "already_exists" => 409
+        "resource_exhausted" => 507
+        "unimplemented" => 501
+        _ => 500
+    }
+}
+
+priv fn envd_answer(conn: i32, mut r: mitosis.http.Request) needs { Guest } fails { Refusal } {
+    let n = r.path.len()
+    let first = r.path[0].clone()
+    if n == 1 && first == "health" && r.method == "GET" {
+        mitosis.http.answer(conn, 204, "")
+        return
+    }
+    if n == 1 && first == "files" && (r.method == "GET" || r.method == "POST") {
+        let q = r.form()
+        let p = speaker(r, q.lookup("username") ?? "")?
+        let path = q.lookup("path") ?? ""
+        if r.method == "GET" { download(conn, place(path, p)?)? } else { mitosis.http.answer(conn, 200, upload(conn, mut r, path, p)?) }
+        return
+    }
+    if n == 2 && r.method == "POST" && (first == "process.Process" || first == "filesystem.Filesystem") {
+        let what = r.path[1].clone()
+        if first == "process.Process" && (what == "Start" || what == "Connect" || what == "StreamInput") {
+            stream(conn, what, mut r)
+            return
+        }
+        let json = if first == "process.Process" { process(conn, what, mut r)? } else {
+            let p = speaker(r, "")?
+            filesystem(what, json_body<PathAsk>(conn, mut r)?, p)?
+        }
+        mitosis.http.answer(conn, 200, json)
+        return
+    }
+    fail refuse("unimplemented", "Mitosis does not support ${r.method} $first in a sandbox")
+}
+
+/// One HTTP request on a connection that is E2B's from here on.
+priv fn envd(conn: i32) needs { Guest } {
+    let _ = say(conn, 'd', b"")
+    try {
+        let .Some(r) = mitosis.http.read(conn)? else { return }
+        envd_answer(conn, mut r)?
+    } catch {
+        mitosis.http.Wrong { status, text } => mitosis.http.answer(conn, status, std.json.encode(Said { code: "invalid_argument", message: text }))
+        Refusal { code, why } => mitosis.http.answer(conn, status_of(code), std.json.encode(Said { code, message: why }))
+    }
+}
+
+priv fn pour(from: i32, to: i32) needs { Linux } {
+    let buf: [u8; 65536] = [0; 65536]
+    while true {
+        let n = Linux.read(from, mut buf)
+        if n <= 0 || !send(to, buf[..n.to_u64()]) { return }
+    }
+}
+
+/// Joins the connection to a port of this machine.
+priv fn tunnel(conn: i32, port: u16) needs { Guest } fails { Trouble } {
+    let fd = Linux.socket(2, 1 | CLOEXEC, 0)
+    let at = std.bytes.Bytes.new()
+    at.push_u16_le(2)
+    at.push_u16_be(port)
+    at.push_u32_be(0x7f00_0001)
+    at.push_u64_le(0)
+    if Users.connect(fd, at.view_of()) != 0 { fail trouble("nothing listens on port $port") }
+    let _ = Linux.set_option(fd, 6, 1, [1], 4)
+    let _ = say(conn, 'd', b"")
+    let pid = Linux.fork()
+    if pid == 0 {
+        pour(conn, fd)
+        let _ = Linux.shutdown(fd, 1)
+        Linux.exit(0)
+    }
+    pour(fd, conn)
+    if pid > 0 { let _ = Linux.kill(pid, KILL) }
+}
+
+test "modes read as Go writes them" {
+    assert letters(0o100644) == "-rw-r--r--" && letters(0o040755) == "drwxr-xr-x"
+    assert letters(0o041777) == "dtrwxrwxrwx" && letters(0o120777) == "Lrwxrwxrwx" && letters(0o020666) == "Dcrw-rw-rw-"
+}
+
+test "paths begin at home" {
+    let p = Person { name: "user", user: 1000, group: 1000, home: "/home/user", groups: [1000] }
+    assert place("a/../b", p)? == "/home/user/b" && place("~/x", p)? == "/home/user/x" && place("/etc/", p)? == "/etc" && place("", p)? == "/home/user"
+    let r = try place("~root", p)
+    assert r is .Err(_)
+}
+
+test "the end of a program is told as Go tells it" {
+    assert end_of(mitosis.wire.Exit { code: 0, signal: 0, timed_out: false }) == "\"end\":{\"exitCode\":0,\"exited\":true,\"status\":\"exit status 0\"}"
+    assert end_of(mitosis.wire.Exit { code: 0, signal: 9, timed_out: false }) == "\"end\":{\"exitCode\":-1,\"exited\":false,\"status\":\"signal: killed\",\"error\":\"signal: killed\"}"
+}

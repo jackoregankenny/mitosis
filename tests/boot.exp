@@ -1,0 +1,17 @@
+#!/usr/bin/expect -f
+# Boots the guest, types commands at its prompt and checks the answers.
+set timeout 20
+cd [file dirname [file dirname [file normalize $argv0]]]
+spawn ./out/mitosis run out/vmlinuz out/initrd.gz
+expect -brace { "mitosis# " {} timeout { puts "\nFAIL: no prompt"; exit 1 } eof { puts "\nFAIL: stopped early"; exit 1 } }
+send "echo \$((6*7)) \$(uname -m) \$(nproc)\r"
+expect -brace { "42 aarch64 1" {} timeout { puts "\nFAIL: no answer"; exit 1 } }
+expect "mitosis# "
+send "sleep 1 && echo woke\r"
+expect -brace { "\nwoke" {} timeout { puts "\nFAIL: timer"; exit 1 } }
+expect "mitosis# "
+send "exit\r"
+expect -brace { eof {} timeout { puts "\nFAIL: did not power off"; exit 1 } }
+set status [lindex [wait] 3]
+if {$status != 0} { puts "\nFAIL: exit status $status"; exit 1 }
+puts "\nPASS"

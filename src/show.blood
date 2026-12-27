@@ -1,0 +1,228 @@
+/// One machine with a screen becomes many while it runs, and every screen is recorded.
+///
+/// macOS allows one machine per process, and a process that has had one can never start copies. So the first machine
+/// lives in this process, and a director, forked before there is any machine, starts the copies.
+/// The first machine's RAM is a file that both have open: splitting it copies no memory at all.
+namespace mitosis.show
+
+priv const FPS: u64 = 30
+/// Microseconds in a second.
+priv const TICKS: u64 = 1_000_000
+/// Frames recorded before the split, and after it.
+priv const BEFORE: u64 = 180
+priv const AFTER: u64 = 450
+
+/// The film: for each frame its time in microseconds and its number of pictures, 8 bytes each, then the pictures.
+struct Film { fd: i32, at: i64, begun: u64, buffer: u64 }
+
+priv fn failure(text: str) -> mitosis.console.Failure { mitosis.console.Failure { text: text.clone() } }
+
+priv fn Film.frame(mut f: Film, screens: [mitosis.screen.Screen])
+    needs { mitosis.host.Host, std.Unsafe } fails { mitosis.console.Failure } {
+    let head = std.ffi.MutPtr.from_raw<u64>(f.buffer)
+    head.write_at(0, (mitosis.host.Os.micros() - f.begun))
+    head.write_at(1, screens.len())
+    for i in 0..screens.len() {
+        let to = f.buffer + 16 + i * mitosis.screen.LOOK
+        let _ = screens[i].look(to)
+    }
+    let size = 16 + screens.len() * mitosis.screen.LOOK
+    if mitosis.host.Libc.write_at(f.fd, f.buffer, size, f.at) != size.to_i64() { fail failure("cannot write the film") }
+    f.at += size.to_i64()
+}
+
+/// Sleeps until `at`, in microseconds.
+priv fn until(at: u64) needs { mitosis.host.Host } {
+    let none: [u64; 1] = [0]
+    while true {
+        let now = mitosis.host.Os.micros()
+        if now >= at { return }
+        let _ = mitosis.host.Libc.poll(mut none, 0, ((at - now) / 1000).to_i32())
+    }
+}
+
+priv fn read_all(fd: i32, size: u64) -> Vec<u8> needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    let out = std.bytes.Bytes.new()
+    let part: Vec<u8> = Vec.filled(65536, 0)
+    while out.len() < size {
+        let want = std.num.min(size - out.len(), 65536)
+        let n = mitosis.host.Libc.read(fd, mut part[..want])
+        if n <= 0 { fail failure("the first machine stopped") }
+        out.push_bytes(part[..n.to_u64()])
+    }
+    out.into_vec()
+}
+
+priv fn drive(mut m: mitosis.machine.Machine) needs { mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.console.Failure } {
+    let said = std.bytes.Bytes.new()
+    while true {
+        match mitosis.console.step(mut m)? {
+            .Printed => m.take_output(mut said)
+            .More => ()
+            .Kicked => return
+            .Off | .Reset => fail failure("the guest stopped: ${std.text.from_utf8_lossy(said.view_of())}")
+        }
+    }
+}
+
+/// One copy, for the rest of its life. `resumed` is where it notes the time.
+priv fn copy(f: mitosis.machine.Frozen, memory: i32, first: u64, screen: u64, resumed: u64)
+    needs { mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.console.Failure } {
+    let _ = mitosis.host.Libc.alarm(((AFTER / FPS) + 20).to_u32())
+    let _ = mitosis.host.Libc.copy(screen, first, mitosis.screen.SIZE)
+    let m = try { mitosis.machine.Machine.thaw(f, memory, mitosis.machine.Fittings { screen })? } catch { e => fail mitosis.console.refused(e) }
+    std.ffi.MutPtr.from_raw<u64>(resumed).write_at(0, mitosis.host.Os.micros())
+    drive(mut m)?
+}
+
+/// Records the first machine, splits it, records the copies. Returns the times it measured.
+priv fn direct(memory: i32, film: i32, count: u64, screens: u64, order: i32, state: i32) -> str
+    needs { mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.console.Failure, mitosis.host.Refused } {
+    let capacity = 16 + count * mitosis.screen.LOOK
+    let film = Film { fd: film, at: 0, begun: mitosis.host.Os.micros(), buffer: mitosis.host.guest_memory(capacity)? }
+    let resumed = mitosis.host.Os.map(16384, -1, true, true)?
+    let first = mitosis.screen.Screen { at: screens }
+    while first.frames() == 0 {
+        if mitosis.host.Os.micros() > film.begun + 20 * TICKS { fail failure("the guest never drew anything") }
+        until(mitosis.host.Os.micros() + TICKS / 200)
+    }
+    let drawn = mitosis.host.Os.micros()
+    for i in 0..BEFORE {
+        until(drawn + i * TICKS / FPS)
+        film.frame([first])?
+    }
+
+    let ordered = mitosis.host.Os.micros()
+    let _ = mitosis.host.Libc.write(order, b"s")
+    let head = std.bytes.Reader.new(read_all(state, 8)?)
+    let size = head.u64_le() ?? 0
+    let bytes = read_all(state, size)?
+    let stopped = mitosis.host.Os.micros()
+    let .Some(f) = mitosis.machine.Frozen.parse(bytes) else { fail failure("the state was damaged on its way") }
+    let all: Vec<mitosis.screen.Screen> = []
+    for n in 1..=count { all.push(mitosis.screen.Screen { at: screens + n * mitosis.screen.SIZE }) }
+    // One after another: macOS starts them no faster when several processes share the work.
+    let pids: Vec<i32> = []
+    for n in 0..count {
+        let pid = mitosis.host.Libc.fork()
+        if pid == 0 {
+            try { copy(f, memory, screens, all[n].at, resumed + n * 8)? } catch { mitosis.console.Failure { text } => {
+                let _ = mitosis.host.Libc.write(2, std.bytes.of_str("copy $n: $text\n"))
+            } }
+            mitosis.host.Libc.exit(1)
+        }
+        if pid < 0 {
+            for started in pids { let _ = mitosis.host.Libc.kill(started, 9) }
+            fail failure("macOS would not start copy $n")
+        }
+        pids.push(pid)
+    }
+    let times = std.ffi.Ptr.from_raw<u64>(resumed)
+    let last: u64 = 0
+    for n in 0..count {
+        while times.read_at(n) == 0 {
+            if mitosis.host.Os.micros() > ordered + 5 * TICKS { fail failure("a copy did not start") }
+            until(mitosis.host.Os.micros() + 1000)
+        }
+        last = std.num.max(last, times.read_at(n))
+    }
+    let start: Vec<u32> = []
+    for s in all { start.push(s.frames()) }
+    let live = mitosis.host.Os.micros()
+    for i in 0..AFTER {
+        until(live + i * TICKS / FPS)
+        film.frame(all)?
+    }
+    let ended = mitosis.host.Os.micros()
+    let slowest: u64 = std.u64.MAX
+    let total: u64 = 0
+    for i in 0..count {
+        let n = std.u32.wrapping_sub(all[i].frames(), start[i]).to_u64()
+        slowest = std.num.min(slowest, n)
+        total += n
+    }
+    for pid in pids { let _ = mitosis.host.Libc.kill(pid, 9) }
+    let status: [i32; 1] = [0]
+    while mitosis.host.Libc.wait(mut status) > 0 {}
+
+    let out = "copies $count\nordered ${(ordered - film.begun)}\nstopped ${(stopped - ordered)}\nlast ${(last - ordered)}\n"
+    out = "${out}frames per second, all: ${total * TICKS / (ended - live)}, slowest: ${slowest * TICKS / (ended - live)}\n"
+    for n in 0..count { out = "${out}resumed ${(times.read_at(n) - ordered)}\n" }
+    out
+}
+
+/// Waits for the order, then interrupts the vCPU until it is acknowledged: macOS can lose a single interrupt.
+priv fn watch(vcpu: u64, order: i32, ack: i32) needs { mitosis.host.Cpu, mitosis.host.Host } {
+    let word: [u8; 1] = [0]
+    // The end of the pipe counts too: without a director there is nothing left to do.
+    let _ = mitosis.host.Libc.read(order, mut word)
+    while true {
+        mitosis.host.Cpu.kick(vcpu)
+        let fds: [u64; 1] = [ack.to_u64() | (1 << 32)]
+        if mitosis.host.Libc.poll(mut fds, 1, 1) > 0 { return }
+    }
+}
+
+pub fn run(b: mitosis.machine.Boot, memory: i32, film: i32, count: u64) -> str
+    needs { std.tasks.Tasks, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.console.Failure } {
+    let order: [i32; 2] = [0, 0]
+    let state: [i32; 2] = [0, 0]
+    let ack: [i32; 2] = [0, 0]
+    let answer: [i32; 2] = [0, 0]
+    if mitosis.host.Libc.pipe(mut order) + mitosis.host.Libc.pipe(mut state) + mitosis.host.Libc.pipe(mut ack) + mitosis.host.Libc.pipe(mut answer) != 0 {
+        fail failure("cannot make a pipe")
+    }
+    if mitosis.host.Libc.truncate(memory, b.ram.to_i64()) != 0 { fail failure("cannot make the memory file") }
+    let screens = mitosis.host.Os.map((count + 1) * mitosis.screen.SIZE, -1, true, true) catch { e => fail mitosis.console.refused(e) }
+    let director = mitosis.host.Libc.fork()
+    if director == 0 {
+        let _ = mitosis.host.Libc.close(state[1])
+        let text = try { direct(memory, film, count, screens, order[1], state[0])? } catch {
+            mitosis.console.Failure { text } => "failed: $text"
+            mitosis.host.Refused { call, code } => "failed: ${mitosis.console.refused(mitosis.host.Refused { call, code }).text}"
+        }
+        let _ = mitosis.host.Libc.write(answer[1], std.bytes.of_str(text))
+        mitosis.host.Libc.exit(0)
+    }
+    // The director alone holds these ends now, so its death is noticed here.
+    let _ = mitosis.host.Libc.close(answer[1])
+    let _ = mitosis.host.Libc.close(order[1])
+    let _ = mitosis.host.Libc.close(state[0])
+    let m = try { mitosis.machine.Machine.boot(b, mitosis.host.Os.map(b.ram, memory, true, true)?, mitosis.machine.Fittings { screen: screens })? } catch {
+        mitosis.host.Refused { call, code } => fail mitosis.console.refused(mitosis.host.Refused { call, code })
+        e => fail mitosis.console.explain(e)
+    }
+    let id = m.id()
+    let from = order[0]
+    let heard = ack[0]
+    let end: Result<(), mitosis.console.Failure> = scope {
+        let watcher = fork { watch(id, from, heard) }
+        let end = try drive(mut m)
+        let _ = mitosis.host.Libc.write(ack[1], b"k")
+        std.tasks.Task.join_ok(move watcher)
+        end
+    }
+    end?
+    let frozen = m.freeze() catch { e => fail mitosis.console.refused(e) }
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(frozen.len())
+    out.push_bytes(frozen)
+    let sent: u64 = 0
+    while sent < out.len() {
+        let n = mitosis.host.Libc.write(state[1], out.view_of()[sent..])
+        if n <= 0 { fail failure("the director stopped") }
+        sent += n.to_u64()
+    }
+    let text = std.bytes.Bytes.new()
+    let part: [u8; 4096] = [0; 4096]
+    while true {
+        let n = mitosis.host.Libc.read(answer[0], mut part)
+        if n <= 0 { break }
+        text.push_bytes(part[..n.to_u64()])
+    }
+    let status: [i32; 1] = [0]
+    let _ = mitosis.host.Libc.wait(mut status)
+    let said = std.text.from_utf8_lossy(text.view_of())
+    if said == "" || said.starts_with("failed") { fail failure(said) }
+    said
+}

@@ -1,0 +1,654 @@
+namespace mitosis.jailer
+
+priv struct Error { text: str, detail: str = "" }
+priv fn detail(text: str, info: str) -> Error { Error { text: text.clone(), detail: info.clone() } }
+priv fn bad(text: str) -> Error { Error { text: text.clone() } }
+priv struct Options {
+    arm: bool = false
+    id: str = ""
+    exe: str = ""
+    base: str = "/srv/jailer"
+    net: str = ""
+    uid: u32 = 0
+    gid: u32 = 0
+    daemon: bool = false
+    pid: bool = false
+    parent: str = ""
+    version: str = "1"
+    files: u64 = 2048
+    size: Option<u64> = .None
+    groups: Vec<str> = []
+    args: Vec<str> = []
+}
+
+priv fn safe_path(path: str) -> bool {
+    for part in path.split("/") {
+        if part == "" || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn invalid_number(kind: str, value: str) -> Error {
+    let name = if kind == "uid" { "Uid" } else { "Gid" }
+    detail("Invalid $kind: $value", "$name(\"$value\")")
+}
+
+priv fn number(value: str, kind: str) -> u32 fails { Error } {
+    let n = std.num.parse_u64(value) catch { _e => fail invalid_number(kind,value) }
+    if n > 0xffffffff { fail invalid_number(kind,value) }
+    n.to_u32()
+}
+
+priv fn parse(args: [str]) -> Options fails { Error } {
+    let o = Options {}
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < args.len() {
+        let k = args[i].clone()
+        i += 1
+        if k == "--" {
+            for s in args[i..] { o.args.push(s.clone()) }
+            break
+        }
+        let label = if k.starts_with("--") { k[2..].clone() } else { k.clone() }
+        if !seen.insert(k.clone()) && k != "--cgroup" && k != "--resource-limit" {
+            fail detail("Failed to parse arguments: The argument '$label' was provided more than once.", "ArgumentParsing(DuplicateArgument(\"$label\"))")
+        }
+        if k == "--daemonize" { o.daemon = true
+            continue }
+        if k == "--new-pid-ns" { o.pid = true
+            continue }
+        match k {
+            "--id" | "--exec-file" | "--uid" | "--gid" | "--chroot-base-dir" | "--netns" | "--cgroup-version" | "--parent-cgroup" | "--resource-limit" | "--cgroup" => ()
+            _ => fail detail("Failed to parse arguments: Found argument '$label' which wasn't expected, or isn't valid in this context.", "ArgumentParsing(UnexpectedArgument(\"$label\"))")
+        }
+        if i == args.len() || args[i].starts_with("--") { fail detail("Failed to parse arguments: The argument '$label' requires a value, but none was supplied.", "ArgumentParsing(MissingValue(\"$label\"))") }
+        let v = args[i].clone()
+        i += 1
+        match k {
+            "--id" => { o.id = v }
+            "--exec-file" => { o.exe = v }
+            "--uid" => { o.uid = number(v, "uid")? }
+            "--gid" => { o.gid = number(v, "gid")? }
+            "--chroot-base-dir" => { o.base = v }
+            "--netns" => {
+                if v == "" { fail bad("Invalid network namespace") }
+                o.net = v
+            }
+            "--parent-cgroup" => {
+                if !safe_path(v) { fail detail("Parent cgroup path is invalid. Path should not be absolute or contain '..' or '.'", "CgroupInvalidParentPath") }
+                o.parent = v
+            }
+            "--cgroup-version" => {
+                let version = std.num.parse_u64(v) catch { _e => 256 }
+                if version > 255 { fail detail("$v is an invalid cgroup version specifier", "CgroupInvalidVersion(\"$v\")") }
+                o.version = "$version"
+            }
+            "--resource-limit" => {
+                let p = v.split("=")
+                if p.len() != 2 { fail detail("Invalid format for resources limits: $v", "ResLimitFormat(\"$v\")") }
+                let n = std.num.parse_u64(p[1]) catch { _e => {
+                    let why = if p[1] == "" { "cannot parse integer from empty string" } else { "number too large to fit in target type" }
+                    for c in std.bytes.of_str(p[1]) { if c < '0' || c > '9' { why = "invalid digit found in string" } }
+                    fail detail("Invalid limit value for resource: ${p[1]}: $why", "ResLimitValue(\"${p[1]}\", \"$why\")")
+                } }
+                match p[0] {
+                    "no-file" => { o.files = n }
+                    "fsize" => { o.size = .Some(n) }
+                    _ => fail detail("Invalid resource argument: ${p[0]}", "ResLimitArgument(\"${p[0]}\")")
+                }
+            }
+            _ => {
+                let p = v.split("=")
+                if p.len() != 2 || p[1] == "" || v.contains("\n") { fail detail("Invalid format for cgroups: $v", "CgroupFormat(\"$v\")") }
+                if !safe_path(p[0]) || p[0].contains("/") || !p[0].contains(".") || p[0].starts_with(".") { fail detail("Cgroup invalid file: $v", "CgroupInvalidFile(\"$v\")") }
+                o.groups.push(v)
+            }
+        }
+    }
+    for k in ["--exec-file","--gid","--id","--uid"] {
+        let label = k[2..].clone()
+        if !seen.contains(k) { fail detail("Failed to parse arguments: Argument '$label' required, but not found.", "ArgumentParsing(MissingArgument(\"$label\"))") }
+    }
+    if o.id.len() == 0 || o.id.len() > 64 { fail detail("Invalid instance ID: Invalid len (${o.id.len()});  the length must be between 1 and 64", "InvalidInstanceId(InvalidLen(${o.id.len()}, 1, 64))") }
+    let position: u64 = 0
+    for ch in std.text.chars(o.id) {
+        if !std.text.is_alphanumeric(ch) {
+            let item = ""
+            std.text.push_char(mut item,ch)
+            if item != "-" { fail detail("Invalid instance ID: Invalid char ($item) at position $position", "InvalidInstanceId(InvalidChar('$item', $position))") }
+        }
+        position += 1
+    }
+    o
+}
+
+priv fn hierarchy(mounts: str, version: str, controller: str) -> str fails { Error } {
+    let found = false
+    for line in mounts.split("\n") {
+        let f = line.split(" ")
+        if f.len() < 4 { continue }
+        if version == "2" && f[2] == "cgroup2" { return f[1].clone() }
+        if version == "1" && f[2] == "cgroup" {
+            found = true
+            for name in f[3].split(",") { if name == controller { return f[1].clone() } }
+        }
+    }
+    if found { fail detail("Controller $controller is unavailable", "CgroupControllerUnavailable(\"$controller\")") }
+    fail bad("Hierarchy not found: No hierarchy found for this cgroup version.")
+}
+
+test "jailer options and cgroup paths" {
+    assert dir_flag(true) == 0o40000 && nofollow(true) == 0o100000
+    assert dir_flag(false) == 0o200000 && nofollow(false) == 0o400000
+    let o = parse(["--id","vm-1","--exec-file","/firecracker","--uid","123","--gid","9","--resource-limit","fsize=44","--","--id","guest"]) catch { _e => Options {} }
+    assert o.uid == 123 && o.gid == 9 && o.files == 2048 && o.version == "1"
+    assert o.args.len() == 2 && o.args[1] == "guest"
+    assert !safe_path("../outside") && !safe_path("/root") && safe_path("parent/child")
+    let mounts = "none /sys/cpu cgroup rw,cpu,cpuacct 0 0\nnone /unified cgroup2 rw 0 0"
+    assert (hierarchy(mounts,"1","cpu") catch { _e => "" }) == "/sys/cpu"
+    assert (hierarchy(mounts,"2","cpu") catch { _e => "" }) == "/unified"
+    assert (hierarchy(mounts,"1","cp") catch { _e => "" }) == ""
+}
+
+shareable extern service J {
+    fn abort_process() = "abort"
+    fn clear() -> i32 = "clearenv"
+    fn close_range(n: i64, first: i64, last: i64, flags: i64) -> i64 = "syscall"
+    fn errno_ptr() -> u64 = "__errno_location"
+    fn copy(@ptr mut at: [i32], src: u64, size: u64) -> u64 = "memcpy"
+    fn describe(code: i32, mut buf: [u8]) -> i32 = "strerror_r"
+    fn real(path: std.ffi.CStr, @ptr mut out: [u8]) -> u64 = "realpath"
+    fn uname(@ptr mut buf: [u8]) -> i32 = "uname"
+    fn statx(n: i64, fd: i32, path: std.ffi.CStr, flags: i32, mask: i32, @ptr mut buf: [u32]) -> i64 = "syscall"
+    fn clock(id: i32, @ptr mut t: [i64]) -> i32 = "clock_gettime"
+    fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "open"
+    fn close(fd: i32) -> i32 = "close"
+    fn read(fd: i32, mut buf: [u8]) -> i64 = "read"
+    fn write(fd: i32, buf: [u8]) -> i64 = "write"
+    fn mkdir(path: std.ffi.CStr, mode: u32) -> i32 = "mkdir"
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 = "chmod"
+    fn chown(path: std.ffi.CStr, uid: u32, gid: u32) -> i32 = "chown"
+    fn own(fd: i32, uid: u32, gid: u32) -> i32 = "fchown"
+    fn node(path: std.ffi.CStr, mode: u32, dev: u64) -> i32 = "mknod"
+    fn limit(kind: i32, @ptr bounds: [u64]) -> i32 = "setrlimit"
+    fn join(fd: i32, kind: i32) -> i32 = "setns"
+    fn unshare(flags: i32) -> i32 = "unshare"
+    fn mount(src: std.ffi.CStr, dst: std.ffi.CStr, fs: u64, flags: u64, data: u64) -> i32 = "mount"
+    fn chdir(path: std.ffi.CStr) -> i32 = "chdir"
+    fn pivot(n: i64, root: std.ffi.CStr, old: std.ffi.CStr) -> i64 = "syscall"
+    fn detach(path: std.ffi.CStr, flags: i32) -> i32 = "umount2"
+    fn remove(path: std.ffi.CStr) -> i32 = "rmdir"
+    fn root(path: std.ffi.CStr) -> i32 = "chroot"
+    fn pid() -> i32 = "getpid"
+    fn sid(pid: i32) -> i32 = "getsid"
+    fn session() -> i32 = "setsid"
+    fn pipe(@ptr mut pair: [i32], flags: i32) -> i32 = "pipe2"
+    fn fork() -> i32 = "fork"
+    fn stop(code: i32) = "_exit"
+    fn dup(fd: i32, dst: i32) -> i32 = "dup2"
+    fn groups(n: u64, list: u64) -> i32 = "setgroups"
+    fn gid(id: u32) -> i32 = "setgid"
+    fn uid(id: u32) -> i32 = "setuid"
+    fn exec(file: std.ffi.CStr, @ptr argv: [u64], @ptr env: [u64]) -> i32 = "execve"
+}
+
+priv fn cs(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Error } {
+    std.ffi.CStr.from_str(s) catch { _e => fail bad("Encountered interior zero byte") }
+}
+
+priv fn terminated(buf: [u8]) -> str {
+    let i: u64 = 0
+    while i < buf.len() && buf[i] != 0 { i += 1 }
+    std.text.from_utf8_lossy(buf[..i])
+}
+
+priv fn errno() -> i32 needs { J } {
+    let code: [i32; 1] = [0]
+    let _ = J.copy(mut code, J.errno_ptr(), 4)
+    code[0]
+}
+
+priv fn problem(what: str) -> Error needs { J } {
+    let code = errno()
+    let buf: [u8; 256] = [0; 256]
+    let _ = J.describe(code, mut buf)
+    let reason = terminated(buf)
+    let kind = match code {
+        1 | 13 => "PermissionDenied"
+        2 => "NotFound"
+        4 => "Interrupted"
+        11 => "WouldBlock"
+        12 => "OutOfMemory"
+        16 => "ResourceBusy"
+        17 => "AlreadyExists"
+        20 => "NotADirectory"
+        21 => "IsADirectory"
+        22 => "InvalidInput"
+        28 => "StorageFull"
+        30 => "ReadOnlyFilesystem"
+        36 => "InvalidFilename"
+        40 => "FilesystemLoop"
+        _ => "Uncategorized"
+    }
+    let cause = "Os { code: $code, kind: $kind, message: \"$reason\" }"
+    let text = "$what: $reason (os error $code)"
+    for (prefix,variant) in [("Failed to canonicalize path ","Canonicalize"),("Failed to open file ","FileOpen"),("Failed to open ","Open"),("Failed to create directory ","CreateDir"),("Failed to change owner for ","ChangeFileOwner"),("Failed to change permissions on ","Chmod")] {
+        if what.starts_with(prefix) { return detail(text,"$variant(\"${what[prefix.len()..]}\", $cause)") }
+    }
+    let variant = match what {
+        "Failed to join network namespace: netns" => "SetNetNs"
+        "Failed to unshare into new mount namespace" => "UnshareNewNs"
+        "Failed to change the propagation type to slave" => "MountPropagationSlave"
+        "Failed to bind mount the jail root directory" => "MountBind"
+        "Failed to change current directory" => "SetCurrentDir"
+        "Failed to create the jail root directory before pivoting root" => "MkdirOldRoot"
+        "Failed to pivot root" => "PivotRoot"
+        "Failed to chdir into chroot directory" => "ChdirNewRoot"
+        "Failed to unmount the old jail root" => "UmountOldRoot"
+        "Failed to remove old jail root directory" => "RmOldRootDir"
+        "Failed to daemonize" => "Daemonize"
+        "Failed to daemonize: setsid" => "SetSid"
+        "Failed to duplicate fd" => "Dup2"
+        "Failed cloning into a new child process" => "Clone"
+        "Failed to exec into Firecracker" => "Exec"
+        _ => ""
+    }
+    if variant == "" { bad(text) } else { detail(text,"$variant($cause)") }
+}
+
+priv fn check(rc: i32, what: str) needs { J } fails { Error } {
+    if rc < 0 { fail problem(what) }
+}
+
+priv fn now(clock: i32) -> i64 needs { J } fails { Error } {
+    let t: [i64; 2] = [0,0]
+    check(J.clock(clock, mut t), "clock_gettime")?
+    t[0] * 1000000 + t[1] / 1000
+}
+
+priv fn real(path: str) -> str needs { J, std.mem.Arena } fails { Error } {
+    let buf: [u8; 4096] = [0; 4096]
+    if J.real(cs(path)?, mut buf) == 0 { fail problem("Failed to canonicalize path $path") }
+    terminated(buf)
+}
+
+priv fn mode(fd: i32, arm: bool) -> u32 needs { J } fails { Error } {
+    let st: [u32; 64] = [0; 64]
+    if J.statx(if arm { 291 } else { 332 }, fd, c"", 0x1000, 0x7ff, mut st) < 0 { fail problem("Cannot get metadata for a file") }
+    st[7] & 0xffff
+}
+
+// ARM64 and x86-64 use different O_DIRECTORY and O_NOFOLLOW bits.
+priv fn dir_flag(arm: bool) -> i32 { if arm { 0x4000 } else { 0x10000 } }
+priv fn nofollow(arm: bool) -> i32 { if arm { 0x8000 } else { 0x20000 } }
+
+priv fn directory(arm: bool, path: str) needs { J, std.mem.Arena } fails { Error } {
+    let p = cs(path)?
+    if J.mkdir(p, 0o777) < 0 && errno() != 17 { fail problem("Failed to create directory $path") }
+    let fd = J.open(p, 0x80000 | dir_flag(arm) | nofollow(arm), 0)
+    check(fd, "Failed to open directory $path")?
+    check(J.close(fd), "close")?
+}
+
+priv fn send(fd: i32, data: [u8]) needs { J } fails { Error } {
+    let i: u64 = 0
+    while i < data.len() {
+        let n = J.write(fd, data[i..])
+        if n <= 0 { fail problem("Failed to write file") }
+        i += n.to_u64()
+    }
+}
+
+priv fn read(path: str) -> str needs { J, std.mem.Arena } fails { Error } {
+    let fd = J.open(cs(path)?, 0x80000, 0)
+    check(fd, "Failed to open file $path")?
+    let data = std.bytes.Bytes.new()
+    let buf: [u8; 4096] = [0; 4096]
+    while true {
+        let n = J.read(fd, mut buf)
+        if n < 0 { let e = problem("Failed to read line from $path")
+            let _ = J.close(fd)
+            fail e }
+        if n == 0 { break }
+        data.push_bytes(buf[..n.to_u64()])
+    }
+    check(J.close(fd), "close")?
+    std.text.from_utf8_lossy(data.view_of())
+}
+
+priv fn save(arm: bool, path: str, data: str, flags: i32, owner: Option<(u32,u32)>) needs { J, std.mem.Arena } fails { Error } {
+    let fd = J.open(cs(path)?, 0x80001 | nofollow(arm) | flags, 0o666)
+    check(fd, "Failed to open file $path")?
+    send(fd, std.bytes.of_str(data))?
+    if owner is .Some(pair) {
+        let (uid,gid) = pair
+        check(J.own(fd,uid,gid), "Failed to change owner for $path")?
+    }
+    check(J.close(fd), "close")?
+}
+
+priv fn copy_exe(o: Options, root: str, name: str, arm: bool) needs { J, std.mem.Arena } fails { Error } {
+    let src = J.open(cs(o.exe)?, 0x80000 | nofollow(arm), 0)
+    check(src, "Failed to open ${o.exe}")?
+    let bits = mode(src,arm)?
+    if bits & 0xf000 != 0x8000 { fail detail("${o.exe} is not a file", "NotAFile(\"${o.exe}\")") }
+    let path = "$root/$name"
+    let dst = J.open(cs(path)?, 0x80041 | nofollow(arm), bits & 0o777)
+    check(dst, "Failed to open $path")?
+    let st: [u32;64] = [0;64]
+    if J.statx(if arm { 291 } else { 332 },dst,c"",0x1000,0x7ff,mut st) < 0 { fail problem("Cannot get metadata for a file: $path") }
+    if st[4] > 1 { fail detail("Detected hard link at: $path", "HardLink(\"$path\")") }
+    if (st[7] & 0xffff) & 0xf000 != 0x8000 { fail detail("$path is not a file", "NotAFile(\"$path\")") }
+    check(J.own(dst,o.uid,o.gid), "Failed to change owner for $path")?
+    let buf: [u8; 65536] = [0;65536]
+    while true {
+        let n = J.read(src,mut buf)
+        if n < 0 { fail problem("Failed to copy ${o.exe} to $path") }
+        if n == 0 { break }
+        send(dst,buf[..n.to_u64()])?
+    }
+    check(J.close(src),"close")?
+    check(J.close(dst),"close")?
+}
+
+priv fn groups(o: Options) needs { J, std.mem.Arena } fails { Error } {
+    if o.groups.len() == 0 && o.version == "1" { return }
+    let mounts = read("/proc/mounts")?
+    let pid = J.pid()
+    if o.groups.len() == 0 {
+        let path = "${hierarchy(mounts,"2","")?}/${o.parent}"
+        let fd = J.open(cs(path)?,0x80000 | dir_flag(o.arm) | nofollow(o.arm),0)
+        if fd < 0 && errno() == 2 { return }
+        check(fd,"Failed to open directory $path")?
+        check(J.close(fd),"close")?
+        save(o.arm,"$path/cgroup.procs","$pid",0x200,.None)?
+        return
+    }
+    let targets: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for entry in o.groups {
+        let p = entry.split("=")
+        let key = p[0].clone()
+        let controller = key.split(".")[0].clone()
+        let base = hierarchy(mounts,o.version,controller)?
+        let path = base.clone()
+        let parents: Vec<str> = [base.clone()]
+        for part in o.parent.split("/") {
+            path = "$path/$part"
+            directory(o.arm,path)?
+            parents.push(path.clone())
+        }
+        let leaf = "$path/${o.id}"
+        directory(o.arm,leaf)?
+        if o.version == "2" {
+            if seen.insert(controller.clone()) {
+                let available = read("$base/cgroup.controllers")?
+                if !" ${available.trim()} ".contains(" $controller ") { fail detail("Controller $controller is unavailable", "CgroupControllerUnavailable(\"$controller\")") }
+                for dir in parents { save(o.arm,"$dir/cgroup.subtree_control","+$controller\n",0x200,.None)? }
+            }
+        } else {
+            let at = parents.len()
+            let inherited = ""
+            while at > 0 {
+                at -= 1
+                inherited = read("${parents[at]}/$key")?.trim().clone()
+                if inherited != "" { break }
+            }
+            if inherited == "" { fail bad("Failed to inherit cgroups configurations from file $key in path $leaf") }
+            for i in at + 1..parents.len() { save(o.arm,"${parents[i]}/$key","$inherited\n",0x200,.None)? }
+            save(o.arm,"$leaf/$key","$inherited\n",0x200,.None)?
+        }
+        save(o.arm,"$leaf/$key","${p[1]}\n",0x200,.None)?
+        let target = if o.version == "2" { "$leaf/cgroup.procs" } else { "$leaf/tasks" }
+        if seen.insert(target.clone()) { targets.push(target) }
+    }
+    for target in targets { save(o.arm,target,"$pid\n",0x200,.None)? }
+}
+
+priv fn cpu(o: Options, root: str) needs { J, std.mem.Arena } fails { Error } {
+    let path = ""
+    for part in ["sys","devices","system","cpu","cpu0"] {
+        path = "$path/$part"
+        directory(o.arm,"$root$path")?
+    }
+    let owner = (o.uid,o.gid)
+    directory(o.arm,"$root$path/cache")?
+    for i in 0..8 {
+        let folder = "$path/cache/index$i"
+        let fd = J.open(cs(folder)?,0x80000 | dir_flag(o.arm),0)
+        if fd < 0 && errno() == 2 { break }
+        check(fd,"Failed to open directory $folder")?
+        check(J.close(fd),"close")?
+        directory(o.arm,"$root$folder")?
+        for key in ["size","level","type","shared_cpu_map","coherency_line_size","number_of_sets"] {
+            let data = read("$folder/$key") catch { _e => continue }
+            save(o.arm,"$root$folder/$key",data,0xc0,.Some(owner))?
+        }
+    }
+    directory(o.arm,"$root$path/regs")?
+    directory(o.arm,"$root$path/regs/identification")?
+    let midr = "$path/regs/identification/midr_el1"
+    save(o.arm,"$root$midr",read(midr)?,0xc0,.Some(owner))?
+}
+
+priv fn node(o: Options, path: str, dev: u64) needs { J, std.mem.Arena } fails { Error } {
+    let p = cs(path)?
+    check(J.node(p,0o20600,dev),"Failed to create $path via mknod inside the jail")?
+    check(J.chown(p,o.uid,o.gid),"Failed to change owner for $path")?
+}
+
+priv fn isolate(o: Options, root: str, arm: bool, misc: str) needs { J, std.mem.Arena } fails { Error } {
+    let dir = cs(root)?
+    check(J.unshare(0x20000),"Failed to unshare into new mount namespace")?
+    check(J.mount(c"",c"/",0,0x84000,0),"Failed to change the propagation type to slave")?
+    check(J.mount(dir,dir,0,0x5000,0),"Failed to bind mount the jail root directory")?
+    check(J.chdir(dir),"Failed to change current directory")?
+    check(J.mkdir(c"old_root",0o600),"Failed to create the jail root directory before pivoting root")?
+    if J.pivot(if arm { 41 } else { 155 },c".",c"old_root") < 0 { fail problem("Failed to pivot root") }
+    check(J.chdir(c"/"),"Failed to chdir into chroot directory")?
+    check(J.detach(c"old_root",2),"Failed to unmount the old jail root")?
+    check(J.remove(c"old_root"),"Failed to remove old jail root directory")?
+    check(J.root(c"."),"Failed to chroot")?
+    for path in ["/","/dev","/dev/net","/run"] {
+        directory(o.arm,path)?
+        check(J.chmod(cs(path)?,0o700),"Failed to change permissions on $path")?
+        check(J.chown(cs(path)?,o.uid,o.gid),"Failed to change owner for $path")?
+    }
+    node(o,"/dev/net/tun",2760)?
+    node(o,"/dev/kvm",2792)?
+    node(o,"/dev/urandom",265)?
+    for line in misc.split("\n") {
+        let parts = line.trim().split(" ")
+        if parts.len() != 2 || (parts[1] != "userfaultfd" && parts[1] != "nitro_enclaves") { continue }
+        let minor = std.num.parse_u64(parts[0]) catch { _e => fail bad("Invalid misc device") }
+        node(o,"/dev/${parts[1]}",2560 | (minor & 255) | ((minor & 0xfff00) << 12))?
+    }
+}
+
+priv fn daemonize(fd: i32) -> i64 needs { J } fails { Error } {
+    let first: i64 = 0
+    for i in 0..2 {
+        let pid = J.fork()
+        check(pid,"Failed to daemonize")?
+        if pid > 0 { J.stop(0) }
+        if i == 0 { check(J.session(),"Failed to daemonize: setsid")?
+            first = now(2)? }
+    }
+    for i in 0..3 { check(J.dup(fd,i.to_i32()),"Failed to duplicate fd")? }
+    check(J.close(fd),"Failed to close /dev/null fd")?
+    first
+}
+
+priv fn execute(o: Options, name: str, start: i64, initial: i64, spent: i64) needs { J, std.mem.Arena } fails { Error } {
+    let path = "/$name"
+    if o.pid {
+        let sid = J.sid(0)
+        check(sid,"Failed to get SID (getsid)")?
+        let leader = sid == J.pid()
+        let ready: [i32;2] = [0,0]
+        check(J.pipe(mut ready,0x80000),"Failed to create PID barrier")?
+        check(J.unshare(0x20000000),"Failed cloning into a new child process")?
+        let child = J.fork()
+        check(child,"Failed cloning into a new child process")?
+        if child > 0 {
+            check(J.close(ready[0]),"close")?
+            save(o.arm,"$path.pid","$child",0xc0,.None)?
+            send(ready[1],[1])?
+            J.stop(0)
+        }
+        check(J.close(ready[1]),"close")?
+        let token: [u8;1] = [0]
+        if J.read(ready[0],mut token) != 1 { fail bad("PID file was not saved") }
+        check(J.close(ready[0]),"close")?
+        if leader { check(J.session(),"Failed to daemonize: setsid")? }
+    } else {
+        save(o.arm,"$path.pid","${J.pid()}",0xc0,.None)?
+    }
+    let argv: Vec<u64> = []
+    for arg in [path.clone(),"--id",o.id.clone(),"--start-time-us","$start","--start-time-cpu-us","$initial","--parent-cpu-time-us","$spent"] {
+        argv.push(cs(arg)?.as_ptr())
+    }
+    for arg in o.args { argv.push(cs(arg)?.as_ptr()) }
+    argv.push(0)
+    check(J.groups(0,0),"Failed to clear supplementary groups")?
+    check(J.gid(o.gid),"Failed to set gid")?
+    check(J.uid(o.uid),"Failed to set uid")?
+    check(J.exec(cs(path)?,argv,[0]),"Failed to exec into Firecracker")?
+}
+
+priv fn launch(args: [str]) needs { J, std.mem.Arena } fails { Error } {
+    let start = now(1)?
+    let initial = now(2)?
+    let o = parse(args)?
+    let info: [u8; 512] = [0;512]
+    check(J.uname(mut info),"uname")?
+    let machine = terminated(info[260..325])
+    if machine != "aarch64" && machine != "x86_64" { fail bad("Unsupported Linux machine $machine") }
+    let arm = machine == "aarch64"
+    o.arm = arm
+    o.exe = real(o.exe)?
+    let parts = o.exe.split("/")
+    let name = parts[parts.len()-1].clone()
+    let source = J.open(cs(o.exe)?,0x280000,0)
+    check(source,"Failed to open ${o.exe}")?
+    if mode(source,arm)? & 0xf000 != 0x8000 { fail detail("${o.exe} is not a file", "NotAFile(\"${o.exe}\")") }
+    check(J.close(source),"close")?
+    let base = real(o.base)?
+    let folder = J.open(cs(base)?,0x280000 | dir_flag(arm),0)
+    if folder < 0 { fail detail("$base is not a directory", "NotADirectory(\"$base\")") }
+    check(J.close(folder),"close")?
+    if o.parent == "" { o.parent = name.clone() }
+    if o.groups.len() == 0 && o.version == "2" { groups(o)? }
+    if o.groups.len() > 0 && o.version != "1" && o.version != "2" {
+        fail detail("Hierarchy not found: No hierarchy found for this cgroup version.", "CgroupHierarchyMissing(\"No hierarchy found for this cgroup version.\")")
+    }
+    for pair in o.groups {
+        let controller = pair.split(".")[0].clone()
+        let mount = hierarchy(read("/proc/mounts")?,o.version,controller)?
+        if o.version == "2" {
+            let available = read("$mount/cgroup.controllers")?
+            if !" ${available.trim()} ".contains(" $controller ") { fail detail("Controller $controller is unavailable", "CgroupControllerUnavailable(\"$controller\")") }
+        }
+    }
+    let misc = read("/proc/misc")?
+    let root = "$base/$name/${o.id}/root"
+    directory(o.arm,"$base/$name")?
+    directory(o.arm,"$base/$name/${o.id}")?
+    directory(o.arm,root)?
+    copy_exe(o,root,name,arm)?
+    if o.net != "" {
+        let fd = J.open(cs(o.net)?,0x80000,0)
+        check(fd,"Failed to open file ${o.net}")?
+        check(J.join(fd,0x40000000),"Failed to join network namespace: netns")?
+        check(J.close(fd),"Failed to close netns fd")?
+    }
+    if o.size is .Some(n) {
+        if J.limit(1,[n,n]) < 0 { fail bad("Failed to set limit for resource: size of file") }
+    }
+    if J.limit(7,[o.files,o.files]) < 0 { fail bad("Failed to set limit for resource: number of file descriptors") }
+    if o.groups.len() > 0 { groups(o)? }
+    let null = if o.daemon { J.open(c"/dev/null",0x80002,0) } else { 0 }
+    check(null,"Failed to open file /dev/null")?
+    if arm { cpu(o,root)? }
+    isolate(o,root,arm,misc)?
+    let spent = now(2)? - initial
+    if o.daemon {
+        spent += daemonize(null)?
+        spent += now(2)?
+    }
+    execute(o,name,start,now(2)?,spent)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, J, std.mem.Arena } {
+        if J.close_range(436,3,0xffffffff,2) < 0 || J.clear() < 0 {
+            std.sys.Stdio.eprintln("Failed to sanitize the Jailer process")
+            J.abort_process()
+            return 1
+        }
+        let args = std.os.args()
+        let help = false
+        let version = false
+        for arg in args {
+            if arg == "--" { break }
+            if arg == "--help" || arg == "-h" { help = true }
+            if arg == "--version" { version = true }
+        }
+        if help || version {
+            let _ = J.write(1,std.bytes.of_str("Jailer v1.19.0\n\n"))
+            if help { let _ = J.write(1,std.bytes.of_str(HELP)) }
+            return 0
+        }
+        try { launch(args)?
+            0 } catch { Error { text, detail: info } => {
+            std.sys.Stdio.eprintln(text)
+            if info != "" { std.sys.Stdio.eprintln("Error: $info") }
+            1
+        } }
+    }
+}
+
+// CLI help from Firecracker v1.19.0, Amazon.com, Inc. Apache-2.0.
+priv const HELP: str = "required arguments:\n  --exec-file <exec-file>   File path to exec into.\n  --gid <gid>               The group identifier the jailer switches to after exec.\n  --id <id>                 Jail ID.\n  --uid <uid>               The user identifier the jailer switches to after exec.\n\noptional arguments:\n  --cgroup <cgroup>                     Cgroup and value to be set by the jailer. It must follow this format: <cgroup_file>=<value> (e.g cpu.shares=10). This argument can be used multiple times to add multiple cgroups.\n  --cgroup-version <cgroup-version>     Select the cgroup version used by the jailer. [default: \"1\"]\n  --chroot-base-dir <chroot-base-dir>   The base folder where chroot jails are located. [default: \"/srv/jailer\"]\n  --daemonize                           Daemonize the jailer before exec, by invoking setsid(), and redirecting the standard I/O file descriptors to /dev/null.\n  --help                                Show the help message.\n  --netns <netns>                       Path to the network namespace this microVM should join.\n  --new-pid-ns                          Exec into a new PID namespace.\n  --parent-cgroup <parent-cgroup>       Parent cgroup in which the cgroup of this microvm will be placed.\n  --resource-limit <resource-limit>     Resource limit values to be set by the jailer. It must follow this format: <resource>=<value> (e.g no-file=1024). This argument can be used multiple times to add multiple resource limits. Current available resource values are:\n\t\tfsize: The maximum size in bytes for files created by the process.\n\t\tno-file: Specifies a value one greater than the maximum file descriptor number that can be opened by this process.\n  --version                             Print the binary version number.\n\nAny arguments after the -- separator will be supplied to the jailed binary.\n\n"
+
+priv fn rejection(args: [str]) -> str {
+    let _ = parse(args) catch { Error { text, detail: _ } => return text }
+    ""
+}
+
+test "jailer rejects malformed options before host setup" {
+    assert rejection([]) == "Failed to parse arguments: Argument 'exec-file' required, but not found."
+    assert rejection(["--uid","4294967296"]) == "Invalid uid: 4294967296"
+    assert rejection(["--netns","--daemonize"]).contains("requires a value")
+    assert rejection(["--parent-cgroup","a/../b"]).contains("invalid")
+    assert rejection(["--cgroup","cpu.max/../../file=x"]).contains("invalid file")
+    assert rejection(["--cgroup-version","256"]).contains("invalid cgroup version")
+    assert rejection(["--resource-limit","no-file=-1"]).contains("Invalid limit")
+    assert rejection(["--id","../bad","--exec-file","a","--uid","0","--gid","0"]).contains("Invalid char (.) at position 0")
+    assert rejection(["--uid","1","--uid","2"]).contains("more than once")
+}
+
+test "jailer accepts repeated resources and both namespace flags" {
+    let o = parse(["--id","test","--exec-file","/bin/fc","--uid","0","--gid","1","--daemonize","--new-pid-ns","--cgroup-version","2","--parent-cgroup","a/b","--cgroup","cpu.max=100 200","--cgroup","memory.max=4096","--resource-limit","no-file=333","--resource-limit","fsize=123"]) catch { _e => Options {} }
+    assert o.daemon && o.pid && o.groups.len() == 2 && o.files == 333 && o.parent == "a/b"
+    assert (o.size ?? 0) == 123
+}
+
+test "select cgroup files in temporary hierarchies" {
+    provide { std.sys.Host, mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs } {
+        let ok = std.test.with_temp_dir("jailer", { base =>
+            let mounts = "none $base/v1 cgroup rw,cpu,cpuacct 0 0\nnone $base/v2 cgroup2 rw 0 0"
+            for version in ["1","2"] {
+                let folder = hierarchy(mounts,version,"cpu")?
+                let leaf = "$folder/parent/guest"
+                std.sys.Fs.make_dir_all(leaf)?
+                let target = if version == "1" { "$leaf/tasks" } else { "$leaf/cgroup.procs" }
+                mitosis.outside.save(target,std.bytes.of_str("123\n"))?
+                assert std.text.from_utf8_lossy(std.sys.Fs.read(target)?) == "123\n"
+            }
+            true
+        }) catch { _e => false }
+        assert ok
+    }
+}

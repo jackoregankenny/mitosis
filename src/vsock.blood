@@ -1,0 +1,635 @@
+/// A virtio vsock, and the socket files behind it, laid out as Firecracker does it.
+///
+/// A program on the host reaches port P of the guest by connecting to the socket file PATH and sending "CONNECT P\n".
+/// Once the guest has accepted, it reads "OK N\n", where N is the port that stands for it, and then the bytes flow.
+/// A connection from the guest to port P of the host (CID 2) goes to whoever listens on the socket file PATH_P.
+namespace mitosis.vsock
+
+priv const HOST: u64 = 2
+priv const STREAM: u16 = 1
+
+priv const REQUEST: u16 = 1
+priv const RESPONSE: u16 = 2
+priv const RST: u16 = 3
+priv const SHUTDOWN: u16 = 4
+priv const RW: u16 = 5
+priv const CREDIT_UPDATE: u16 = 6
+priv const CREDIT_REQUEST: u16 = 7
+
+/// Flags of SHUTDOWN: whoever sends it will not receive any more, or not send.
+priv const DEAF: u32 = 1
+priv const MUTE: u32 = 2
+
+/// struct virtio_vsock_hdr, before every packet.
+priv const HEAD: u64 = 44
+priv const PACKET: u64 = 65536
+/// Bytes kept from the guest for each connection, when the host is slow to take them.
+priv const ROOM: u32 = 262_144
+/// Beyond this many connections, each new one gets a quarter of that, so that all together stay below 70 MiB. What the
+/// guest was once told it may send is always taken.
+priv const ROOMY: u64 = 32
+/// Connections, including those that have not said where to yet, as many as Firecracker has. Fewer if this process may not
+/// open that many files.
+priv const MOST: u64 = 1023
+/// Ports from here to twice this stand for programs on the host that connected to the guest.
+priv const HOST_PORTS: u32 = 1 << 30
+/// Answers to packets that belong to no connection. A guest that provokes more goes without.
+priv const REFUSALS: u64 = 1024
+
+priv const TICK_MS: u64 = 500
+/// Ticks before a guest that does not answer is given up: for a new connection, and for one that ends.
+priv const PATIENCE: u32 = 5
+priv const LONG_PATIENCE: u32 = 20
+
+priv const NAME_LISTENER: u64 = 1 << 62
+
+@derive(Copy, std.Eq, std.Show)
+enum Phase {
+    /// The host has yet to say which port it wants.
+    Asking
+    /// The guest has to be asked.
+    Calling
+    /// The guest was asked.
+    Ringing
+    /// The guest asked, and has to be told yes.
+    Answering
+    Open
+    /// The guest has to be told that it is over.
+    Broken
+    Gone
+}
+
+/// One connection.
+struct Line {
+    name: u64
+    fd: i32
+    phase: Phase
+    room: u32 = ROOM
+    host_port: u32
+    guest_port: u32
+    /// What the host has said so far, while it is asking.
+    said: std.bytes.Bytes
+    readable: bool = true
+    writable: bool = true
+    /// From the guest, not yet taken by the host.
+    up: std.bytes.Bytes
+    /// Counters of bytes, which wrap: passed on to the host, and as last told to the guest.
+    passed: u32 = 0
+    told: u32 = 0
+    /// Sent to the guest, how many of those it took out of its buffer, and the size of that buffer.
+    sent: u32 = 0
+    taken: u32 = 0
+    guest_room: u32 = 0
+    /// The guest was asked for news of its buffer, and has not said anything since.
+    asked: bool = false
+    owes_credit: bool = false
+    /// The guest will not receive any more, or not send.
+    deaf: bool = false
+    mute: bool = false
+    /// The host has closed its end, and the guest was told.
+    ended: bool = false
+    /// The host was told that the guest is done.
+    shut: bool = false
+    ticks: u32 = 0
+}
+
+pub struct Vsock {
+    pub device: mitosis.virtio.Device
+    /// Readable whenever `Vsock.wake` has something to do.
+    pub kq: i32
+    pub cid: u64
+    priv file: Option<(u64, u64)> = .None
+    priv path: str
+    priv ceiling: u64 = MOST
+    priv listener: i32
+    /// Someone may be waiting to be accepted.
+    priv knock: bool
+    priv lines: Vec<Line>
+    priv refusals: Vec<(u32, u32)>
+    priv counter: u64
+    priv port: u32
+    priv turn: u64
+    priv alarmed: bool
+    /// The guest must hear that all its connections are gone, because this is a copy.
+    priv news: bool
+    /// It was told, and has not dealt with it. A connection made now would be closed along with the old ones.
+    priv settling: bool
+}
+
+priv fn make(cid: u64, path: str, listener: i32, kq: i32) -> Vsock {
+    let config = std.bytes.Bytes.new()
+    config.push_u64_le(cid)
+    Vsock {
+        device: mitosis.virtio.Device.new(19, 0, 0, 3, config.into_vec())
+        kq, cid, path: path.clone(), listener, knock: true, lines: [], refusals: [], counter: 0, port: HOST_PORTS - 1, turn: 0
+        alarmed: false, news: false, settling: false
+    }
+}
+
+/// One with no sockets behind it, to check a frozen state against.
+pub fn Vsock.blank() -> Vsock { make(0, "", -1, -1) }
+
+/// Listens on the new socket file `path`. `.None` if it cannot.
+pub fn Vsock.new(cid: u64, path: str) -> Option<Vsock> needs { mitosis.host.Host } {
+    let listener = mitosis.sock.listen_file(path)?
+    let kq = mitosis.host.Os.queue()
+    if !mitosis.host.Os.watch(kq, listener, NAME_LISTENER, false) { return .None }
+    let v = make(cid, path, listener, kq)
+    let limit = mitosis.host.Libc.sysconf(if mitosis.host.Os.numbers().child_signal == 20 { 5 } else { 4 })
+    if limit > 0 { v.ceiling = std.num.min(MOST, std.num.max(limit.to_u64(), 32) - 32) }
+    v.file = mitosis.outside.identity(path, false)
+    // The guest of a copy keeps the sockets of the connections it lost until its programs close them. It would refuse a new
+    // connection from the port of one of those, so no two machines count from the same port. A host program may come before
+    // the guest knows that it is a copy, so this cannot wait until then.
+    let r: [u8; 4] = [0; 4]
+    mitosis.host.Os.random(mut r)
+    let random = std.bytes.Reader.new(r)
+    v.port = HOST_PORTS + (random.u32_le() ?? 0) % HOST_PORTS
+    .Some(move v)
+}
+
+/// Gives the socket file up, for a vsock that is replaced before its machine starts.
+pub fn Vsock.close(v: Vsock) needs { mitosis.host.Host } {
+    if v.file.is_some() && v.file == mitosis.outside.identity(v.path, false) { let _ = try mitosis.outside.unlink(v.path) }
+    let _ = mitosis.host.Libc.close(v.listener)
+    let _ = mitosis.host.Libc.close(v.kq)
+}
+
+priv fn line(name: u64, fd: i32, phase: Phase) -> Line {
+    Line { name, fd, phase, host_port: 0, guest_port: 0, said: std.bytes.Bytes.new(), up: std.bytes.Bytes.new() }
+}
+
+/// The port in "CONNECT 52\n".
+pub fn wanted_port(said: [u8]) -> Option<u32> {
+    let text = std.text.from_utf8_slice(said) catch { _e => return .None }
+    let words: Vec<str> = []
+    for w in text.trim().split(" ") { if w != "" { words.push(w.clone()) } }
+    if words.len() < 2 || std.text.ascii_lower_str(words[0].clone()) != "connect" { return .None }
+    let port = std.num.parse_u64(words[1]) catch { _e => return .None }
+    if port > 0xffff_ffff { .None } else { .Some(port.to_u32()) }
+}
+
+/// Reads what the host asks for, and not a byte more: the rest is for the guest.
+priv fn Line.listen(mut l: Line) needs { mitosis.host.Host } {
+    let byte: [u8; 1] = [0]
+    while l.readable && l.phase == .Asking {
+        let got = mitosis.host.Libc.read(l.fd, mut byte)
+        if got < 0 && mitosis.host.Os.errno() == mitosis.host.Os.numbers().blocked {
+            l.readable = false
+            return
+        }
+        if got > 0 { l.said.push_byte(byte[0]) }
+        if got > 0 && byte[0] != '\n' && l.said.len() < 32 { continue }
+        l.phase = .Gone
+        if got > 0 && wanted_port(l.said.view_of()) is .Some(port) {
+            l.guest_port = port
+            l.phase = .Calling
+        }
+    }
+}
+
+/// Passes on to the host what the guest sent, as far as it goes without waiting.
+priv fn Line.flush(mut l: Line) needs { mitosis.host.Host } {
+    if l.phase != .Open { return }
+    while l.writable && l.up.len() > 0 {
+        let put = mitosis.host.Libc.write(l.fd, l.up.view_of())
+        if put > 0 {
+            l.up.consume(put.to_u64())
+            // Slow, but alive.
+            l.ticks = 0
+            l.passed = std.u32.wrapping_add(l.passed, put.to_u32())
+        } else if mitosis.host.Os.errno() == mitosis.host.Os.numbers().blocked { l.writable = false } else {
+            l.phase = .Broken
+            return
+        }
+    }
+    if std.u32.wrapping_sub(l.passed, l.told) >= l.room / 2 { l.owes_credit = true }
+    if l.up.len() > 0 || !l.mute { return }
+    if l.deaf { l.phase = .Broken } else if !l.shut {
+        let _ = mitosis.host.Libc.shutdown(l.fd, 1)
+        l.shut = true
+    }
+}
+
+/// Fills one of the guest's buffers. The caller has checked that everything fits.
+priv fn Vsock.fill(mut v: Vsock, ram: mitosis.virtio.Ram, c: mitosis.virtio.Chain, head: [u8], data: [u8]) needs { mitosis.host.Host, std.Unsafe } {
+    let total = HEAD + data.len()
+    let at: u64 = 0
+    for p in c.parts {
+        let into: u64 = 0
+        while into < p.len && at < total {
+            let (piece, from) = if at < HEAD { (head, at) } else { (data, at - HEAD) }
+            let k = std.num.min(piece.len() - from, p.len - into)
+            let _ = mitosis.host.Libc.copy_in(p.host + into, piece[from..from + k], k)
+            into += k
+            at += k
+        }
+    }
+    v.device.stats.inc("rx_packets_count")
+    v.device.stats.add("rx_bytes_count", data.len())
+    v.device.queues[0].give(ram, c.head, total)
+    if v.device.queues[0].publish(ram) { v.device.interrupt = v.device.interrupt | 1 }
+}
+
+priv fn header(cid: u64, host_port: u32, guest_port: u32, len: u64, op: u16, flags: u32, room: u32, passed: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(HOST)
+    b.push_u64_le(cid)
+    b.push_u32_le(host_port)
+    b.push_u32_le(guest_port)
+    b.push_u32_le(len.to_u32())
+    b.push_u16_le(STREAM)
+    b.push_u16_le(op)
+    b.push_u32_le(flags)
+    b.push_u32_le(room)
+    b.push_u32_le(passed)
+    b
+}
+
+/// One of the guest's buffers, and how much data it has room for.
+priv fn Vsock.buffer(mut v: Vsock, ram: mitosis.virtio.Ram) -> Option<(mitosis.virtio.Chain, u64)> needs { std.Unsafe } fails { mitosis.virtio.Broken } {
+    let .Some(c) = v.device.queues[0].take(ram)? else { return .None }
+    let room: u64 = 0
+    for p in c.parts {
+        if !p.write { fail mitosis.virtio.Broken { why: 30 } }
+        room += p.len
+    }
+    if room < HEAD { fail mitosis.virtio.Broken { why: 31 } }
+    .Some((c, room - HEAD))
+}
+
+@derive(Copy, std.Eq)
+enum Did { Nothing, Sent, Full }
+
+/// Sends the guest one packet of line `i`, if there is one to send.
+priv fn Vsock.step(mut v: Vsock, ram: mitosis.virtio.Ram, i: u64, mut part: Vec<u8>) -> Did
+    needs { mitosis.host.Host, std.Unsafe } fails { mitosis.virtio.Broken } {
+    let phase = v.lines[i].phase
+    let away = std.u32.wrapping_sub(v.lines[i].sent, v.lines[i].taken)
+    let free: u32 = if away < v.lines[i].guest_room { v.lines[i].guest_room - away } else { 0 }
+    let hears = phase == .Open && !v.lines[i].deaf && !v.lines[i].ended && v.lines[i].readable
+    let op = match phase {
+        .Calling => REQUEST
+        .Answering => RESPONSE
+        .Broken => RST
+        .Open => if hears && free > 0 { RW } else if hears && !v.lines[i].asked { CREDIT_REQUEST } else if v.lines[i].owes_credit { CREDIT_UPDATE } else { return .Nothing }
+        _ => return .Nothing
+    }
+    let .Some((c, room)) = v.buffer(ram)? else { return .Full }
+    let len: u64 = 0
+    let flags: u32 = 0
+    if op == RW {
+        let want = std.num.min(std.num.min(room, free.to_u64()), PACKET)
+        // A buffer without room for data would look like the end of it.
+        if want == 0 { fail mitosis.virtio.Broken { why: 32 } }
+        let got = mitosis.host.Libc.read(v.lines[i].fd, mut part[..want])
+        if got > 0 { len = got.to_u64() } else if got == 0 {
+            // Like Firecracker: whoever closes the host's end is taken to be gone altogether.
+            op = SHUTDOWN
+            flags = DEAF | MUTE
+            v.lines[i].ended = true
+        } else {
+            v.device.queues[0].untake(1)
+            if mitosis.host.Os.errno() == mitosis.host.Os.numbers().blocked { v.lines[i].readable = false } else { v.lines[i].phase = .Broken }
+            // There may still be something else to say.
+            return v.step(ram, i, mut part)?
+        }
+    }
+    let h = header(v.cid, v.lines[i].host_port, v.lines[i].guest_port, len, op, flags, v.lines[i].room, v.lines[i].passed)
+    v.fill(ram, c, h.view_of(), part[..len])
+    v.lines[i].sent = std.u32.wrapping_add(v.lines[i].sent, len.to_u32())
+    v.lines[i].told = v.lines[i].passed
+    v.lines[i].owes_credit = false
+    match op {
+        REQUEST => { v.lines[i].phase = .Ringing }
+        RESPONSE => { v.lines[i].phase = .Open }
+        RST => { v.lines[i].phase = .Gone }
+        CREDIT_REQUEST => { v.lines[i].asked = true }
+        _ => ()
+    }
+    .Sent
+}
+
+/// Accepts whoever waits at the socket file.
+priv fn Vsock.admit(mut v: Vsock) needs { mitosis.host.Host } {
+    while v.knock {
+        let .Some(fd) = mitosis.sock.accept(v.listener) else {
+            v.knock = false
+            return
+        }
+        v.counter += 1
+        if !v.make_room() || !mitosis.host.Os.watch(v.kq, fd, v.counter, true) {
+            let _ = mitosis.host.Libc.close(fd)
+            continue
+        }
+        let l = line(v.counter, fd, .Asking)
+        l.room = v.room()
+        v.device.stats.inc("conns_added"); v.lines.push(l)
+    }
+}
+
+/// At the limit, whoever has waited longest without saying where to makes room. False if all have.
+priv fn Vsock.make_room(mut v: Vsock) -> bool needs { mitosis.host.Host } {
+    if v.lines.len() < v.ceiling { return true }
+    let oldest = v.lines.len()
+    for i in 0..v.lines.len() {
+        if v.lines[i].phase == .Asking && (oldest == v.lines.len() || v.lines[i].name < v.lines[oldest].name) { oldest = i }
+    }
+    if oldest == v.lines.len() { return false }
+    v.drop_line(oldest)
+    true
+}
+
+priv fn Vsock.drop_line(mut v: Vsock, i: u64) needs { mitosis.host.Host } {
+    let _ = mitosis.host.Libc.close(v.lines[i].fd)
+    v.device.stats.inc("conns_removed")
+    let _ = try v.lines.swap_remove(i)
+}
+
+priv fn Vsock.find(v: Vsock, host_port: u32, guest_port: u32) -> Option<u64> {
+    for i in 0..v.lines.len() {
+        if v.lines[i].host_port == host_port && v.lines[i].guest_port == guest_port && v.lines[i].phase != .Asking && v.lines[i].phase != .Gone { return .Some(i) }
+    }
+    .None
+}
+
+/// A port for a host program that has just said where it wants to go.
+priv fn Vsock.next_port(mut v: Vsock) -> u32 {
+    while true {
+        v.port = if v.port + 1 >= HOST_PORTS * 2 { HOST_PORTS } else { v.port + 1 }
+        let free = true
+        for l in v.lines { if l.host_port == v.port { free = false } }
+        if free { break }
+    }
+    v.port
+}
+
+/// Tells the guest that this is a copy, whose connections stayed with the original. True once it knows.
+priv fn Vsock.tell(mut v: Vsock, ram: mitosis.virtio.Ram) -> bool needs { mitosis.host.Host, std.Unsafe } fails { mitosis.virtio.Broken } {
+    if v.news {
+        let .Some(c) = v.device.queues[2].take(ram)? else { return false }
+        if !c.parts[0].write || c.parts[0].len < 4 { fail mitosis.virtio.Broken { why: 33 } }
+        // VIRTIO_VSOCK_EVENT_TRANSPORT_RESET. Linux does not align its buffers for these.
+        let _ = mitosis.host.Libc.copy_in(c.parts[0].host, [0, 0, 0, 0], 4)
+        v.device.queues[2].give(ram, c.head, 4)
+        if v.device.queues[2].publish(ram) { v.device.interrupt = v.device.interrupt | 1 }
+        v.news = false
+        v.settling = true
+    }
+    !v.settling
+}
+
+/// Moves every connection on as far as it goes.
+priv fn Vsock.pump(mut v: Vsock, ram: mitosis.virtio.Ram) needs { mitosis.host.Host, std.Unsafe } fails { mitosis.virtio.Broken } {
+    v.admit()
+    for i in 0..v.lines.len() {
+        if v.lines[i].phase == .Asking {
+            v.lines[i].listen()
+            if v.lines[i].phase == .Calling { v.lines[i].host_port = v.next_port() }
+        }
+        v.lines[i].flush()
+    }
+    if !v.device.live() || !v.tell(ram)? { return v.tidy() }
+    let full = false
+    while !full && v.refusals.len() > 0 {
+        let .Some((c, _room)) = v.buffer(ram)? else {
+            full = true
+            break
+        }
+        let (host_port, guest_port) = v.refusals[v.refusals.len() - 1]
+        let _ = try v.refusals.pop()
+        let h = header(v.cid, host_port, guest_port, 0, RST, 0, 0, 0)
+        v.fill(ram, c, h.view_of(), [])
+    }
+    // One packet from each in turn, so that a busy connection does not take all the guest's buffers.
+    let part: Vec<u8> = Vec.filled(PACKET, 0)
+    let idle: u64 = 0
+    while !full && idle < v.lines.len() {
+        v.turn = if v.turn + 1 >= v.lines.len() { 0 } else { v.turn + 1 }
+        match v.step(ram, v.turn, mut part)? {
+            .Sent => { idle = 0 }
+            .Nothing => { idle += 1 }
+            .Full => { full = true }
+        }
+    }
+    v.tidy()
+}
+
+priv fn Vsock.tidy(mut v: Vsock) needs { mitosis.host.Host } {
+    let waits = false
+    let i: u64 = 0
+    while i < v.lines.len() {
+        if v.lines[i].phase == .Gone {
+            v.drop_line(i)
+            continue
+        }
+        if v.lines[i].waits() { waits = true } else { v.lines[i].ticks = 0 }
+        i += 1
+    }
+    if waits && !v.alarmed { v.alarmed = mitosis.host.Os.alarm(v.kq, TICK_MS) }
+}
+
+/// The guest, or the host at the very end, owes an answer.
+priv fn Line.waits(l: Line) -> bool { l.phase == .Calling || l.phase == .Broken || l.phase == .Ringing || (l.phase == .Open && (l.ended || (l.deaf && l.mute))) }
+
+/// Everything waiting in the guest's transmit queue.
+priv fn Vsock.transmit(mut v: Vsock, ram: mitosis.virtio.Ram) needs { mitosis.host.Host, std.Unsafe } fails { mitosis.virtio.Broken } {
+    let any = false
+    let packet: Vec<u8> = Vec.filled(HEAD + PACKET, 0)
+    if v.device.pending == 0 { v.device.pending = v.device.queues[1].waiting(ram)? }
+    let bytes: u64 = 0
+    while v.device.pending > 0 && bytes < 4 << 20 {
+        let c = v.device.queues[1].take_waiting(ram)?
+        v.device.pending -= 1
+        let len: u64 = 0
+        for p in c.parts {
+            if p.write || p.len > packet.len() - len { fail mitosis.virtio.Broken { why: 34 } }
+            let _ = mitosis.host.Libc.copy_bytes(mut packet[len..], p.host, p.len)
+            len += p.len
+            bytes += p.len
+        }
+        v.device.stats.inc("tx_packets_count")
+        if len >= HEAD { v.device.stats.add("tx_bytes_count", len - HEAD) }
+        v.device.queues[1].give(ram, c.head, 0)
+        any = true
+        if len < HEAD || !v.hear(packet[..len]) { fail mitosis.virtio.Broken { why: 35 } }
+    }
+    if any && v.device.queues[1].publish(ram) { v.device.interrupt = v.device.interrupt | 1 }
+}
+
+priv fn Vsock.refuse(mut v: Vsock, host_port: u32, guest_port: u32) {
+    if v.refusals.len() < REFUSALS { v.refusals.push((host_port, guest_port)) }
+}
+
+/// Takes in one packet. False if it is malformed. Answers are sent later, by `Vsock.pump`.
+priv fn Vsock.hear(mut v: Vsock, packet: [u8]) -> bool needs { mitosis.host.Host } {
+    let r = std.bytes.Reader.new(packet)
+    let heard = try_head(mut r)
+    let .Some(h) = heard else { return false }
+    let data = packet[HEAD..]
+    if h.len.to_u64() > data.len() { return false }
+    data = data[..h.len.to_u64()]
+    if h.kind != STREAM {
+        if h.op != RST { v.refuse(h.host_port, h.guest_port) }
+        return true
+    }
+    if h.to != HOST { return true }
+    let .Some(i) = v.find(h.host_port, h.guest_port) else {
+        if h.op == REQUEST { v.connect(h) } else if h.op != RST { v.refuse(h.host_port, h.guest_port) }
+        return true
+    }
+    v.lines[i].hear(h, data)
+    true
+}
+
+/// How much a new connection may have waiting here.
+priv fn Vsock.room(v: Vsock) -> u32 {
+    let large: u64 = 0
+    for l in v.lines { if l.room == ROOM { large += 1 } }
+    if large < ROOMY { ROOM } else { ROOM / 4 }
+}
+
+@derive(Copy)
+struct Heard { to: u64, guest_port: u32, host_port: u32, len: u32, kind: u16, op: u16, flags: u32, room: u32, taken: u32 }
+
+priv fn try_head(mut r: std.bytes.Reader) -> Option<Heard> {
+    // The guest cannot speak for anyone else, so whom it claims to be does not matter.
+    let _ = r.u64_le()?
+    .Some(Heard {
+        to: r.u64_le()?, guest_port: r.u32_le()?, host_port: r.u32_le()?, len: r.u32_le()?
+        kind: r.u16_le()?, op: r.u16_le()?, flags: r.u32_le()?, room: r.u32_le()?, taken: r.u32_le()?
+    })
+}
+
+/// The guest wants to reach the program that listens on PATH_PORT.
+priv fn Vsock.connect(mut v: Vsock, h: Heard) needs { mitosis.host.Host } {
+    if (h.host_port >= HOST_PORTS && h.host_port < HOST_PORTS * 2) || !v.make_room() { return v.refuse(h.host_port, h.guest_port) }
+    let .Some(fd) = mitosis.sock.reach_file("${v.path}_${h.host_port}") else { return v.refuse(h.host_port, h.guest_port) }
+    v.counter += 1
+    if !mitosis.host.Os.watch(v.kq, fd, v.counter, true) {
+        let _ = mitosis.host.Libc.close(fd)
+        return v.refuse(h.host_port, h.guest_port)
+    }
+    let l = line(v.counter, fd, .Answering)
+    l.room = v.room()
+    l.host_port = h.host_port
+    l.guest_port = h.guest_port
+    l.guest_room = h.room
+    v.device.stats.inc("conns_added"); v.lines.push(l)
+}
+
+priv fn Line.hear(mut l: Line, h: Heard, data: [u8]) needs { mitosis.host.Host } {
+    l.guest_room = h.room
+    l.taken = h.taken
+    l.asked = false
+    match h.op {
+        RST => { l.phase = .Gone }
+        RESPONSE => if l.phase == .Ringing {
+            let text = std.bytes.of_str("OK ${l.host_port}\n")
+            l.phase = if mitosis.host.Libc.write(l.fd, text) == text.len().to_i64() { .Open } else { .Broken }
+        }
+        SHUTDOWN => if l.phase == .Open {
+            if h.flags & DEAF != 0 { l.deaf = true }
+            if h.flags & MUTE != 0 { l.mute = true }
+        }
+        RW => if l.phase == .Open && !l.mute && !l.ended {
+            // The guest was told how much room there is.
+            if data.len() > l.room.to_u64() - l.up.len() { l.phase = .Broken } else {
+                l.up.push_bytes(data)
+                l.flush()
+            }
+        }
+        CREDIT_REQUEST => { l.owes_credit = true }
+        _ => ()
+    }
+}
+
+/// The guest rang queue `q`.
+pub fn Vsock.work(mut v: Vsock, q: u32, ram: mitosis.virtio.Ram) needs { mitosis.host.Host, std.Unsafe } {
+    try {
+        if q == 1 { v.transmit(ram)? }
+        // The guest hands the event's buffer back once it has dealt with it.
+        if q == 2 { v.settling = false }
+        v.pump(ram)?
+    } catch { mitosis.virtio.Broken { why } => {
+        let _ = why
+        v.device.fail_guest()
+    } }
+}
+
+/// Handles whatever happened on the host's side. Never waits.
+pub fn Vsock.wake(mut v: Vsock, ram: mitosis.virtio.Ram) needs { mitosis.host.Host, std.Unsafe } {
+    for e in mitosis.host.Os.events(v.kq) {
+        if e.what == .Timer {
+            v.alarmed = false
+            for i in 0..v.lines.len() {
+                // Nobody can be asked anything before the guest's driver has begun, or while a copy settles.
+                if !v.lines[i].waits() || (v.lines[i].phase == .Calling && (!v.device.live() || v.news || v.settling)) { continue }
+                v.lines[i].ticks += 1
+                if v.lines[i].ticks >= (if v.lines[i].phase == .Open { LONG_PATIENCE } else { PATIENCE }) {
+                    v.lines[i].phase = if v.lines[i].phase == .Broken || v.lines[i].phase == .Calling { .Gone } else { .Broken }
+                }
+            }
+            continue
+        }
+        if e.name == NAME_LISTENER {
+            v.knock = true
+            continue
+        }
+        for i in 0..v.lines.len() { if v.lines[i].name == e.name {
+            if e.what == .Read { v.lines[i].readable = true } else { v.lines[i].writable = true }
+            break
+        } }
+    }
+    try { v.pump(ram)? } catch { mitosis.virtio.Broken { why } => {
+        let _ = why
+        v.device.fail_guest()
+    } }
+}
+
+/// The guest reset the device. Connections cannot outlive that.
+pub fn Vsock.drop_all(mut v: Vsock) needs { mitosis.host.Host } {
+    for l in v.lines { let _ = mitosis.host.Libc.close(l.fd) }
+    v.lines.clear()
+    v.refusals.clear()
+    v.news = false
+    v.settling = false
+}
+
+/// The device alone. Its connections belong to this process and cannot be copied.
+pub fn Vsock.freeze(v: Vsock, mut out: std.bytes.Bytes) {
+    out.push_u64_le(v.cid)
+    v.device.freeze(mut out)
+}
+
+/// Restores the device. The next `Vsock.wake` tells the guest that its connections are gone. Its listeners stay.
+pub fn Vsock.thaw(mut v: Vsock, mut r: std.bytes.Reader, ram: mitosis.virtio.Ram) -> Option<()> {
+    let cid = r.u64_le()?
+    if v.kq >= 0 && v.cid != cid { return .None }
+    v.device.thaw(mut r, ram)?
+    v.news = v.device.live()
+    .Some(())
+}
+
+test "only a CONNECT line names a port" {
+    assert wanted_port(b"CONNECT 52\n") == .Some(52)
+    assert wanted_port(b"connect 4294967295\n") == .Some(4294967295)
+    for bad in ["CONNECT\n", "CONNECT x\n", "CONNECT -1\n", "CONNECT 4294967296\n", "GET / HTTP/1.1\n", "\n", ""] { assert wanted_port(std.bytes.of_str(bad)).is_none() }
+}
+
+test "pending calls and resets need timers" {
+    assert line(1, -1, .Calling).waits() && line(2, -1, .Broken).waits()
+    assert !line(3, -1, .Open).waits()
+}
+
+test "many connections share the room" {
+    let v = Vsock.blank()
+    let total: u64 = 0
+    for i in 0..MOST {
+        let l = line(i, -1, .Open)
+        l.room = v.room()
+        total += l.room.to_u64()
+        v.device.stats.inc("conns_added"); v.lines.push(l)
+    }
+    assert v.lines[31].room == ROOM && v.lines[32].room == ROOM / 4 && total < 70 << 20
+}

@@ -1,0 +1,235 @@
+/// What Mitosis asks of the computer it runs on. `mitosis.mac` and `mitosis.linux` answer; nothing else in the engine
+/// knows which of them it has.
+namespace mitosis.host
+
+/// C library functions that are the same everywhere. Pointers are `u64`.
+pub shareable extern service Libc {
+    fn environment(key: std.ffi.CStr, value: std.ffi.CStr, replace: i32) -> i32 = "setenv"
+    fn getenv(@ptr key: [u8]) -> u64 = "getenv"
+    fn strcmp(value: u64, @ptr expected: [u8]) -> i32 = "strcmp"
+    fn copy(to: u64, from: u64, len: u64) -> u64 = "memmove"
+    fn copy_in(guest: u64, @ptr from: [u8], len: u64) -> u64 = "memcpy"
+    fn copy_words(to: u64, @ptr from: [u64], len: u64) -> u64 = "memcpy"
+    fn copy_out(@ptr mut to: [u64], from: u64, len: u64) -> u64 = "memcpy"
+    fn copy_error(@ptr mut to: [i32], from: u64, len: u64) -> u64 = "memcpy"
+    fn copy_bytes(@ptr mut to: [u8], guest: u64, len: u64) -> u64 = "memcpy"
+    fn compare(a: u64, b: u64, len: u64) -> i32 = "memcmp"
+    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+    fn advise(addr: u64, size: u64, hint: i32) -> i32 = "madvise"
+    fn unmap(at: u64, len: u64) -> i32 = "munmap"
+    fn poll(@ptr mut fds: [u64], count: u32, timeout: i32) -> i32 = "poll"
+    fn read(fd: i32, mut buf: [u8]) -> i64 = "read"
+    fn write(fd: i32, buf: [u8]) -> i64 = "write"
+    fn pipe(@ptr mut fds: [i32]) -> i32 = "pipe"
+    fn isatty(fd: i32) -> i32 = "isatty"
+    fn tcgetattr(fd: i32, @ptr mut mode: [u64]) -> i32 = "tcgetattr"
+    fn tcsetattr(fd: i32, when: i32, @ptr mode: [u64]) -> i32 = "tcsetattr"
+    fn cfmakeraw(@ptr mut mode: [u64]) = "cfmakeraw"
+    fn write_at(fd: i32, guest: u64, len: u64, offset: i64) -> i64 = "pwrite"
+    fn read_at(fd: i32, guest: u64, len: u64, offset: i64) -> i64 = "pread"
+    fn fsync(fd: i32) -> i32 = "fsync"
+    fn seek(fd: i32, offset: i64, from: i32) -> i64 = "lseek"
+    fn create(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "open"
+    fn file_info(fd: i32, @ptr mut info: [u64]) -> i32 = "fstat"
+    fn open_in(folder: i32, path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "openat"
+    fn truncate(fd: i32, size: i64) -> i32 = "ftruncate"
+    fn close(fd: i32) -> i32 = "close"
+    fn unlink(path: std.ffi.CStr) -> i32 = "unlink"
+    fn rename(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 = "rename"
+    fn mkdir(path: std.ffi.CStr, mode: u32) -> i32 = "mkdir"
+    fn chdir(path: std.ffi.CStr) -> i32 = "chdir"
+    fn umask(mask: u32) -> u32 = "umask"
+    fn chmod(fd: i32, mode: u32) -> i32 = "fchmod"
+    fn dup2(from: i32, to: i32) -> i32 = "dup2"
+    fn execvp(file: std.ffi.CStr, @ptr argv: [u64]) -> i32 = "execvp"
+    fn window(fd: i32, what: u64, ...@ptr mut size: [u64]) -> i32 = "ioctl"
+    fn fork() -> i32 = "fork"
+    fn pid() -> i32 = "getpid"
+    fn exit(code: i32) = "_exit"
+    fn setsid() -> i32 = "setsid"
+    fn signal(signal: i32, handler: u64) -> u64 = "signal"
+    fn kill(pid: i32, signal: i32) -> i32 = "kill"
+    fn alarm(seconds: u32) -> u32 = "alarm"
+    fn reap(pid: i32, @ptr mut status: [i32], flags: i32) -> i32 = "waitpid"
+    fn get_limit(resource: i32, @ptr mut bounds: [u64]) -> i32 = "getrlimit"
+    fn set_limit(resource: i32, @ptr bounds: [u64]) -> i32 = "setrlimit"
+    fn sysconf(key: i32) -> i64 = "sysconf"
+    fn link(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 = "link"
+    fn inspect(path: std.ffi.CStr, @ptr mut info: [u64]) -> i32 = "lstat"
+    fn follow(path: std.ffi.CStr, @ptr mut info: [u64]) -> i32 = "stat"
+    fn wait(@ptr mut status: [i32]) -> i32 = "wait"
+    /// Seconds since 1970. Pass 0.
+    fn time(at: u64) -> u64 = "time"
+    /// Clock 0 is the date, in seconds and nanoseconds.
+    fn clock(clock: i32, @ptr mut at: [u64]) -> i32 = "clock_gettime"
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    fn connect(fd: i32, address: [u8]) -> i32 = "connect"
+    fn bind(fd: i32, address: [u8]) -> i32 = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 = "listen"
+    fn accept(fd: i32, address: u64, size: u64) -> i32 = "accept"
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
+    fn set_option(fd: i32, level: i32, name: i32, @ptr value: [i32], size: u32) -> i32 = "setsockopt"
+    fn get_option(fd: i32, level: i32, name: i32, @ptr mut value: [i32], @ptr mut size: [u32]) -> i32 = "getsockopt"
+    fn name(fd: i32, @ptr mut address: [u8], @ptr mut size: [u32]) -> i32 = "getsockname"
+    fn flock(fd: i32, how: i32) -> i32 = "flock"
+    fn fcntl(fd: i32, what: i32, ...arg: i32) -> i32 = "fcntl"
+    fn fcntl_words(fd: i32, what: i32, ...@ptr mut words: [u64]) -> i32 = "fcntl"
+}
+
+@derive(std.Show)
+pub struct Refused { pub call: str, pub code: i32 }
+
+pub fn ok(code: i32, call: str) fails { Refused } {
+    if code != 0 { fail Refused { call: call.clone(), code } }
+}
+
+/// The names that systems gave different numbers.
+@derive(Copy)
+pub struct Numbers {
+    /// How a socket address begins, for the internet and for a file.
+    pub internet: [u8; 2]
+    pub file: [u8; 2]
+    pub nonblock: i32
+    pub sol_socket: i32
+    pub reuse: i32
+    pub send_room: i32
+    pub receive_room: i32
+    pub send_time: i32
+    pub receive_time: i32
+    pub outcome: i32
+    /// Do not kill the process for writing to a closed socket. 0 where that is a matter of signals.
+    pub no_pipe: i32
+    pub blocked: i32
+    pub refused: i32
+    pub in_progress: i32
+    pub child_signal: i32
+    pub mode_word: u64
+    pub nofollow_nonblock: i32
+    pub create: i32
+    pub exclusive: i32
+    pub truncate: i32
+    pub append: i32
+}
+
+@derive(Copy, std.Eq)
+pub enum What { Read, Write, Timer }
+
+@derive(Copy)
+pub struct Event { pub name: u64, pub what: What }
+
+/// A part of a machine's memory, from its beginning.
+@derive(Copy)
+pub struct Range { pub at: u64, pub len: u64 }
+
+pub shareable service Os {
+    fn numbers() -> Numbers
+    fn errno() -> i32
+    /// A clock that only goes forward, the same in every process.
+    fn hole(fd: i32, start: u64, length: u64) fails { Refused }
+    fn page_size() -> u64
+    fn micros() -> u64
+    fn random(mut buf: [u8])
+    /// Memory: `fd`'s bytes, or with -1 zeros. Changes are private to this process, unless `shared`.
+    fn special_ram(size: u64, huge: bool, socket: i32) -> u64 fails { Refused }
+    fn map(size: u64, fd: i32, shared: bool, writable: bool) -> u64 fails { Refused }
+    /// Makes the new file `to` with the contents of an open one, sharing the data if the file system can.
+    fn clone(from: i32, to: std.ffi.CStr) -> bool
+    /// Waits until the drive itself has all of an open file or folder. False if it does not.
+    fn flush(fd: i32) -> bool
+    /// Which parts of `size` bytes at `mem`, a private mapping of the file `base`, differ from it. With `verify`, whatever
+    /// the system says is unchanged is compared.
+    fn changed(mem: u64, size: u64, base: i32, verify: bool) -> Vec<Range> fails { Refused }
+    /// The parts of a private mapping that this process has to itself. Everything else reads as its file, or as zeros.
+    /// Unlike `footprint` this counts each page once. It takes about 8 ms for 512 MB on macOS.
+    fn own(mem: u64, size: u64) -> Vec<Range> fails { Refused }
+    /// Takes away this process's own view of memory that a guest has too, until it next looks. macOS counts a page twice in
+    /// `footprint` once both have touched it, and then counts it once again. The contents stay.
+    fn unsee(mem: u64, size: u64)
+    /// Microseconds of processor time that a process and its guest have used.
+    fn worked(pid: i32) -> u64
+    /// Bytes of memory that a process has to itself.
+    fn footprint(pid: i32) -> u64
+    /// The process that listens at the other end of a socket file, or 0.
+    fn owner(fd: i32) -> i32
+    /// Marks an open file as this process's own, until the process ends in whatever way. False if another has it. The mark is
+    /// not passed on by `fork`, and closing any descriptor of the file gives it up.
+    fn exchange(a: std.ffi.CStr, b: std.ffi.CStr) -> bool
+    fn claim(fd: i32) -> bool
+    /// The process that has claimed a file, 0 if none has, or -1 if the system does not say.
+    fn claimant(fd: i32) -> i32
+    /// Optional stable handle that becomes readable after process teardown.
+    fn process_handle(pid: i32) -> i32
+    fn stop_handle(fd: i32) -> bool
+    /// A queue of events, which is itself a descriptor that can be read when there are any.
+    fn tap(name: str) -> i32
+    fn restrict_calls() -> bool
+    fn queue() -> i32
+    /// Reports each time that `fd` becomes readable, and with `both` writable. Closing `fd` ends it.
+    fn watch(queue: i32, fd: i32, name: u64, both: bool) -> bool
+    /// One event, after `ms`.
+    fn alarm(queue: i32, ms: u64) -> bool
+    /// What has happened since the last call. Never waits.
+    fn events(queue: i32) -> Vec<Event>
+}
+
+/// A virtual processor and the interrupt controller beside it. The words mean something only to its layer.
+@derive(Copy)
+pub struct Vcpu { pub bias: u64 = 0, pub index: u64 = 0, pub siblings: [i32; 32] = [0; 32], pub length: u64 = 0, pub id: u64, pub run: u64, pub vm: i32, pub cpu: i32, pub gic: i32, pub target: u32, pub generation_changed: bool = false }
+
+/// Host memory that the guest sees at `guest`.
+@derive(Copy)
+pub struct Window { pub host: u64, pub guest: u64, pub size: u64, pub execute: bool }
+
+pub enum Exit {
+    /// `Cpu.kick` interrupted it.
+    On { index: u64, pc: u64, context: u64 }
+    Affinity { index: u64 }
+    Park
+    Kicked
+    /// The guest reads a device, and waits for `Cpu.answer`.
+    Read { address: u64, width: u64 }
+    Write { address: u64, width: u64, value: u64 }
+    Off
+    Reset
+    Strange { what: str, syndrome: u64, pc: u64, address: u64 }
+}
+
+pub shareable service Cpu {
+    /// Which layer this is. A frozen machine only fits the layer that froze it.
+    fn dirty(c: Vcpu, size: u64) -> Vec<u64> fails { Refused }
+    fn kind() -> u32
+    /// A machine with this memory and no state. It belongs to the calling thread from here on.
+    fn create(count: u64, profile: mitosis.templates.Profile, windows: [Window]) -> Vcpu fails { Refused }
+    /// How much address space the distributor and the redistributor take.
+    fn secondary(root: Vcpu, index: u64) -> Vcpu fails { Refused }
+    fn destroy(c: Vcpu)
+    fn affinity(root: Vcpu, index: u64) -> u64 fails { Refused }
+    fn gic() -> (u64, u64) fails { Refused }
+    /// Where the guest begins, and its first argument.
+    fn start(c: Vcpu, pc: u64, argument: u64) fails { Refused }
+    fn run(mut c: Vcpu) -> Exit fails { Refused }
+    fn psci_reply(c: Vcpu, value: u64) fails { Refused }
+    fn answer(mut c: Vcpu, value: u64) fails { Refused }
+    /// Sets the level of a shared interrupt.
+    fn line(c: Vcpu, spi: u32, level: bool) fails { Refused }
+    /// Gives the memory of `w`, a part of the machine's own windows, back to the host. Both sides then see what is at
+    /// `offset` of the file `fd` that it is a private mapping of, or with -1 zeros, and it costs nothing until written to.
+    fn forget(w: Window, fd: i32, offset: u64) fails { Refused }
+    /// Makes `run` return, from any thread. It may have to be repeated.
+    fn kick(id: u64)
+    fn freeze(c: Vcpu) -> Vec<u8> fails { Refused }
+    /// Restores what `freeze` gave. The guest's clock carries on from where it stopped.
+    fn offset(c: Vcpu) -> u64 fails { Refused }
+    fn thaw(c: Vcpu, state: [u8], offset: u64) fails { Refused }
+}
+
+/// The operating system. `Cpu` comes on top where machines run.
+pub bundle Host = { Libc, Os }
+
+pub const GICD: u64 = 0x0800_0000
+pub const GICR: u64 = 0x1000_0000
+
+/// Page-aligned guest memory, zeroed on first touch.
+pub fn guest_memory(size: u64) -> u64 needs { Os } fails { Refused } { Os.map(size, -1, false, true)? }
+
+pub const X86: u32 = 0x3638_564b

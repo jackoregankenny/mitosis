@@ -1,0 +1,364 @@
+/// Saved machines: snapshots that remember an environment, a folder and how to be started, and recipes that make them.
+/// All of that is in setup.json, beside the meta.json of a machine or a snapshot. The environment may hold keys, so it is
+/// never listed: only the names are.
+namespace mitosis.serve
+
+/// Bytes of environment that a machine can remember.
+priv const ROOM_FOR_ENV: u64 = 256 << 10
+/// How long a machine that is being built may take, in seconds.
+priv const BUILDING: u64 = 7200
+/// What is kept of the output of a step, for when it fails.
+priv const TAIL: u64 = 4096
+
+/// What every program in a machine gets, and what its copies are unless asked for something else.
+@derive(std.Json)
+priv struct Setup {
+    /// NAME=VALUE
+    env: Vec<str> = []
+    cwd: str = ""
+    ports: Vec<u16> = []
+    internet: bool = false
+    ttl_s: u64 = 0
+}
+
+/// A file for a machine that is being built.
+@derive(std.Json)
+priv struct Gift {
+    to: str
+    /// Where it is, seen from the recipe's folder. Whoever sends the recipe fills in `base64` from it.
+    from: str = ""
+    base64: str = ""
+    mode: str = "644"
+}
+
+@derive(std.Json)
+priv struct Recipe {
+    name: str = ""
+    from: str = "base"
+    memory_mb: u64 = 0
+    files: Vec<Gift> = []
+    steps: Vec<str> = []
+    env: Vec<str> = []
+    cwd: str = ""
+    ports: Option<Vec<u16>> = .None
+    internet: Option<bool> = .None
+    ttl_s: Option<u64> = .None
+    /// Runs last, so that what it leaves in memory is saved too.
+    warm: str = ""
+    /// Runs in a copy. If it fails, nothing is saved.
+    check: str = ""
+}
+
+/// The lines that tell how a build goes. The last is a `Made` or a `Broke`.
+@derive(std.Json)
+priv struct Doing { doing: str }
+@derive(std.Json)
+priv struct Did { done: str, ms: u64 }
+@derive(std.Json)
+priv struct Made { saved: Snapshot }
+@derive(std.Json)
+priv struct Broke { error: str, output: str }
+
+priv fn setup_in(text: str) -> Setup { std.json.decode<Setup>(text) catch { _e => Setup {} } }
+
+/// Shells keep the caller's private overrides separate from saved settings.
+pub fn shell_setup(dir: str, id: str, vars: Vec<str>) -> (Vec<str>, str) needs { std.sys.Fs } {
+    let s = read_json<Setup>("$dir/machines/$id/setup.json") ?? Setup {}
+    (merged(s.env, vars), s.cwd.clone())
+}
+
+priv fn setup_of(id: str) -> Setup needs { std.sys.Fs } { read_json<Setup>("machines/$id/setup.json") ?? Setup {} }
+
+/// A file's whole path. Without a / at its beginning it is in the folder that the machine's programs start in.
+priv fn seen_from(id: str, path: str) -> str needs { std.sys.Fs } {
+    if path == "" || path.starts_with("/") { return path.clone() }
+    let cwd = setup_of(id).cwd
+    "${if cwd == "" { "/root" } else { cwd }}/$path"
+}
+
+/// The name in NAME=VALUE.
+priv fn name_of(pair: str) -> str {
+    let at = pair.find("=") catch { _e => return pair.clone() }
+    pair[..at].clone()
+}
+
+/// `over` goes before `base`.
+priv fn merged(base: Vec<str>, over: Vec<str>) -> Vec<str> {
+    let taken: Map<str, bool> = Map.new()
+    for x in over { taken.insert(name_of(x), true) }
+    let out: Vec<str> = []
+    for x in base { if !taken.contains(name_of(x)) { out.push(x.clone()) } }
+    for x in over { out.push(x.clone()) }
+    out
+}
+
+/// Fails for what a machine cannot remember. It never says a value.
+priv fn sound(s: Setup) fails { mitosis.http.Wrong } {
+    let size: u64 = 0
+    for x in s.env {
+        size += x.len()
+        let at = x.find("=") catch { _e => 0 }
+        if at == 0 || x.contains("\0") { fail wrong(400, "env is a list of NAME=VALUE") }
+    }
+    if size > ROOM_FOR_ENV { fail wrong(413, "the environment is too large: it can have ${ROOM_FOR_ENV >> 10} KB") }
+    if s.cwd != "" && (!s.cwd.starts_with("/") || s.cwd.contains("\0") || s.cwd.len() > 4000) { fail wrong(400, "cwd must begin with /") }
+    for p in s.ports { if p == 0 || p == mitosis.wire.PORT { fail wrong(400, "port $p of a machine cannot be opened") } }
+    if s.ttl_s > LONGEST { fail wrong(400, "ttl_s can be a year at most") }
+}
+
+/// What a snapshot remembers: what its machine did, and what `a` changes about that.
+priv fn remembered(s: Setup, a: Snap) -> Setup fails { mitosis.http.Wrong } {
+    let out = Setup { env: merged(s.env, a.env), cwd: if a.cwd == "" { s.cwd.clone() } else { a.cwd.clone() }, ports: a.ports.clone() ?? s.ports.clone(), internet: a.internet ?? s.internet, ttl_s: a.ttl_s ?? s.ttl_s }
+    sound(out)?
+    out
+}
+
+/// Turns what was left out of `c` into what the snapshot says, and returns what the new machines remember.
+priv fn settled(mut c: Create, s: Setup) -> Setup fails { mitosis.http.Wrong } {
+    if c.ports is .None {
+        let ports: Vec<mitosis.keeper.Port> = []
+        for p in s.ports { ports.push(mitosis.keeper.Port { guest: p }) }
+        c.ports = .Some(ports)
+    }
+    c.internet = .Some(c.internet ?? s.internet)
+    c.ttl_s = .Some(c.ttl_s ?? s.ttl_s)
+    let ports = c.ports.clone() ?? []
+    remembered(s, Snap { env: c.env.clone(), cwd: c.cwd.clone(), ports: .Some([p.guest for p in ports]), internet: c.internet, ttl_s: c.ttl_s })?
+}
+
+/// A snapshot as it is listed: with its size, what it remembers, and the names of its environment.
+priv fn listed(id: str) -> Option<Snapshot> needs { std.sys.Fs, mitosis.host.Host } {
+    let s = read_json<Snapshot>("snapshots/$id/meta.json")?
+    let r = read_json<Setup>("snapshots/$id/setup.json") ?? Setup {}
+    s.env = [name_of(x) for x in r.env]
+    s.env.sort()
+    s.cwd = r.cwd.clone()
+    s.ports = r.ports.clone()
+    s.internet = r.internet
+    s.ttl_s = r.ttl_s
+    s.disk_bytes = mitosis.outside.taken("snapshots/$id/disk")
+    s.memory_bytes = mitosis.outside.taken("snapshots/$id/memory")
+    .Some(s)
+}
+
+/// Refuses a recipe with something in it that would be ignored, which is most often a slip.
+priv fn recipe(v: std.json.Value) -> Recipe fails { mitosis.http.Wrong } {
+    let known = "name from about memory_mb files steps env cwd ports internet ttl_s warm check"
+    match v {
+        .Object { keys, .. } => for i in 0..keys.len() {
+            if !known.split(" ").contains(keys[i].clone()) { fail wrong(400, "a recipe has no '${keys[i]}'. It has: $known") }
+        }
+        _ => fail wrong(400, "a recipe is a JSON object")
+    }
+    let text = v.encode()
+    std.json.decode<Recipe>(text) catch { e => fail wrong(400, "bad recipe: ${std.json.Bad.format_in(e, std.bytes.of_str(text))}") }
+}
+
+priv fn tell<T: std.Json>(client: i32, line: T) needs { mitosis.host.Host } fails { mitosis.http.Wrong } {
+    if !mitosis.http.chunk(client, std.bytes.of_str("${std.json.encode(line)}\n")) { fail wrong(0, "the client left") }
+}
+
+/// Runs a program and keeps only the end of what it says. The client's end is its end too.
+priv fn ran(client: i32, id: str, cmd: str, env: Vec<str>, cwd: str) -> (mitosis.wire.Exit, str) needs { mitosis.host.Host } fails { mitosis.http.Wrong } {
+    let e = mitosis.wire.Exec { cmd: ["sh", "-c", cmd.clone()], env: env.clone(), cwd: cwd.clone(), timeout_ms: 0 }
+    let .Some(fd) = ask(id, 'x', std.json.encode(e)) else { fail silent(id) }
+    defer { let _ = mitosis.host.Libc.close(fd) }
+    let end = std.bytes.Bytes.new()
+    mitosis.wire.push(mut end, 'z', [])
+    let _ = mitosis.http.send(fd, end.view_of())
+    let box = mitosis.wire.Inbox.new()
+    let tail = std.bytes.Bytes.new()
+    let buf: [u8; 65536] = [0; 65536]
+    while true {
+        while box.next() is .Some(f) {
+            match f.kind {
+                'o' | 'e' => {
+                    tail.push_bytes(f.body)
+                    let n = tail.len()
+                    if n > TAIL { tail.consume(n - TAIL) }
+                }
+                'x' => {
+                    let x = std.json.decode_bytes<mitosis.wire.Exit>(f.body) catch { _e => fail wrong(500, "the agent makes no sense") }
+                    return (x, std.text.from_utf8_lossy(tail.view_of()))
+                }
+                _ => fail wrong(500, std.text.from_utf8_lossy(f.body))
+            }
+        }
+        let fds: [u64; 2] = [fd.to_u64() | (1 << 32), client.to_u64() | (1 << 32)]
+        if box.broken || mitosis.host.Libc.poll(mut fds, 2, -1) <= 0 { fail wrong(500, "the agent stopped answering") }
+        if fds[1] >> 48 != 0 && mitosis.host.Libc.read(client, mut buf) <= 0 { fail wrong(0, "the client left") }
+        if fds[0] >> 48 == 0 { continue }
+        let n = mitosis.host.Libc.read(fd, mut buf)
+        if n <= 0 { fail wrong(500, "the machine stopped before the program did") }
+        box.add(buf[..n.to_u64()])
+    }
+    fail wrong(500, "the agent stopped answering")
+}
+
+/// One step of a build, as the client sees it. `output` is left with what it said if it fails.
+priv fn act(client: i32, id: str, title: str, cmd: str, env: Vec<str>, cwd: str, mut output: str) needs { mitosis.host.Host } fails { mitosis.http.Wrong } {
+    tell(client, Doing { doing: title.clone() })?
+    let begun = mitosis.host.Os.micros()
+    let (x, said) = ran(client, id, cmd, env, cwd)?
+    if x.code != 0 {
+        output = said
+        for pair in env {
+            let at = name_of(pair).len() + 1
+            if at < pair.len() { output = output.replace(pair[at..], "***") }
+        }
+        fail wrong(500, "this failed with code ${x.code}: $title${if x.signal == 9 { ". It was killed, most likely because the machine ran out of memory" } else { "" }}")
+    }
+    tell(client, Did { done: title.clone(), ms: (mitosis.host.Os.micros() - begun) / 1000 })?
+}
+
+/// Puts one file into a machine.
+priv fn give(client: i32, id: str, g: Gift) needs { mitosis.host.Host } fails { mitosis.http.Wrong } {
+    let mode = std.num.parse_u64_radix(g.mode, 8) catch { _e => fail wrong(400, "bad mode ${g.mode} for ${g.to}") }
+    let bytes = std.enc.base64_decode_vec_with(std.bytes.of_str(g.base64), .Standard, .Strict) catch { _e => fail wrong(400, "the contents of ${g.to} are not base64") }
+    let .Some(fd) = ask(id, 'w', std.json.encode(mitosis.wire.File { path: g.to.clone(), mode })) else { fail silent(id) }
+    defer { let _ = mitosis.host.Libc.close(fd) }
+    let at: u64 = 0
+    while true {
+        let n = std.num.min(bytes.len() - at, 65536)
+        let out = std.bytes.Bytes.new()
+        mitosis.wire.push(mut out, if n > 0 { 'i' } else { 'z' }, bytes[at..at + n])
+        // If the agent gave up, it has said why.
+        if !mitosis.http.send(fd, out.view_of()) || n == 0 { break }
+        at += n
+    }
+    let box = mitosis.wire.Inbox.new()
+    let _ = file_reply(client, fd, mut box)?
+}
+
+/// Does what the recipe says in the machine `id`, and freezes it into the folder `dir`.
+priv fn follow(client: i32, id: str, a: Recipe, dir: str, mut output: str) -> Snapshot
+    needs { std.sys.Fs, mitosis.host.Host } fails { mitosis.http.Wrong } {
+    let s = setup_of(id)
+    for g in a.files { give(client, id, g)? }
+    for x in a.steps { act(client, id, x, x, s.env, "/root", mut output)? }
+    // Only what the warm-up reads should fill the memory that every copy starts with.
+    let quoted = s.cwd.replace("'", "'\\''")
+    act(client, id, "clean up", "${if s.cwd == "" { "" } else { "mkdir -p '$quoted' && " }}sync && echo 3 > /proc/sys/vm/drop_caches", s.env, "/root", mut output)?
+    if a.warm != "" { act(client, id, "warm up: ${a.warm}", a.warm, s.env, s.cwd, mut output)? }
+    tell(client, Doing { doing: "save" })?
+    let begun = mitosis.host.Os.micros()
+    let made = capture(id, dir, a.name, Snap { ports: a.ports.clone(), internet: a.internet, ttl_s: a.ttl_s })?
+    tell(client, Did { done: "save", ms: (mitosis.host.Os.micros() - begun) / 1000 })?
+    made
+}
+
+priv fn reserved(name: str) -> bool needs { std.sys.Fs } {
+    if std.text.ascii_lower_str(name.clone()) == "base" { return true }
+    let .Some(s) = read_json<Snapshot>("snapshots/$name/meta.json") else { return false }
+    s.id == "base"
+}
+
+priv fn changing(name: str) -> i32 needs { mitosis.host.Host } fails { mitosis.http.Wrong } {
+    let fd = mitosis.outside.open("locks/$name", .Appending) catch { e => fail failed(e) }
+    if !mitosis.host.Os.claim(fd) {
+        let _ = mitosis.host.Libc.close(fd)
+        fail wrong(409, "$name is being changed")
+    }
+    fd
+}
+
+// Release the name before acknowledging deletion. The next request can reuse it immediately.
+priv fn delete_snapshot(name: str) needs { std.sys.Fs, mitosis.host.Host } fails { mitosis.http.Wrong } {
+    if reserved(name) { fail wrong(409, "base stays") }
+    let lock = changing(name)?
+    defer { let _ = mitosis.host.Libc.close(lock) }
+    if !remove("snapshots/$name") { fail wrong(500, "the snapshot cannot be deleted completely") }
+}
+
+priv fn exchange(dir: str, place: str) -> bool needs { mitosis.host.Host } {
+    provide { std.mem.Arena } {
+        let a = std.ffi.CStr.from_str(dir) catch { _e => return false }
+        let b = std.ffi.CStr.from_str(place) catch { _e => return false }
+        mitosis.host.Os.exchange(a, b)
+    }
+}
+
+/// Makes a saved machine from a recipe, and tells the client how it goes, one line of JSON at a time.
+priv fn build(client: i32, a: Recipe, parent: str, again: bool)
+    needs { std.tasks.Tasks, std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.http.Wrong } {
+    if !good_name(a.name) || reserved(a.name) { fail wrong(400, "'${a.name}' cannot be the name of a saved machine: up to 40 letters, digits, dots, dashes and underscores") }
+    if a.from != "base" && a.from != parent { fail wrong(400, "allow the parent with --from ${a.from}") }
+    let lock = changing(a.name)?
+    defer { if lock >= 0 { let _ = mitosis.host.Libc.close(lock) } }
+    if !good_name(a.from) || !(std.sys.Fs.exists("snapshots/${a.from}/state") ?? false) { fail wrong(404, "there is no snapshot ${a.from}") }
+    let place = "snapshots/${a.name}"
+    if !again && (std.sys.Fs.exists(place) ?? false) { fail wrong(409, "there is a saved machine ${a.name} already") }
+    let memory = std.sys.Fs.stat("snapshots/${a.from}/memory") catch { _e => fail wrong(500, "the snapshot ${a.from} is damaged") }
+    if a.memory_mb > memory.len >> 20 { fail wrong(400, "${a.name} needs ${a.memory_mb} MB of memory, and machines made from ${a.from} have ${memory.len >> 20} MB") }
+    // A slip in these should not take minutes to show.
+    let _ = remembered(Setup {}, Snap { env: a.env.clone(), cwd: a.cwd.clone(), ports: a.ports.clone(), ttl_s: a.ttl_s })?
+    let pipe: [i32; 2] = [0, 0]
+    if mitosis.host.Libc.pipe(mut pipe) != 0 { fail wrong(500, "cannot make a pipe") }
+    defer { let _ = mitosis.host.Libc.close(pipe[0]); let _ = mitosis.host.Libc.close(pipe[1]) }
+    let _ = mitosis.host.Libc.signal(14, 0)
+    let _ = mitosis.host.Libc.alarm(BUILDING.to_u32())
+    let guard = mitosis.pool.draft() catch { e => fail failed(e) }
+    defer { let _ = mitosis.host.Libc.close(guard) }
+    let id = launch(Create { from: a.from.clone(), env: a.env.clone(), cwd: a.cwd.clone() }, "snapshots/${a.from}", client, pipe[0], pipe[1], true, 0, guard)?.machines[0].id.clone()
+    if !mitosis.http.begin(client, "application/x-ndjson") {
+        let _ = end(id)
+        return
+    }
+    let dir = "making/build-${mitosis.host.Libc.pid()}"
+    let output = ""
+    try {
+        let _ = follow(client, id, a, dir, mut output)?
+        let _ = end(id)
+        if a.check != "" {
+            // Whoever starts a copy gets just this. Ports are left out: they may be taken now, and free later.
+            id = launch(Create { from: a.name.clone() }, dir, client, pipe[0], pipe[1], false, 0, guard)?.machines[0].id.clone()
+            let s = setup_of(id)
+            act(client, id, "check in a copy: ${a.check}", a.check, s.env, s.cwd, mut output)?
+            let _ = end(id)
+        }
+        if again && (std.sys.Fs.exists(place) ?? false) {
+            if !exchange(dir, place) { fail wrong(500, "cannot replace ${a.name}") }
+            discard_snapshot(dir)
+        } else if !(mitosis.outside.rename(dir, place) catch { e => fail failed(e) }) { fail wrong(409, "there is a saved machine ${a.name} already") }
+        let .Some(saved) = listed(a.name) else { fail wrong(500, "${a.name} is gone again") }
+        let _ = mitosis.host.Libc.close(lock)
+        lock = -1
+        tell(client, Made { saved })?
+    } catch { mitosis.http.Wrong { text, .. } => {
+        let _ = end(id)
+        discard_snapshot(dir)
+        let _ = mitosis.http.chunk(client, std.bytes.of_str("${std.json.encode(Broke { error: text, output })}\n"))
+    } }
+    let _ = mitosis.http.chunk(client, [])
+}
+
+test "later environments win, by name" {
+    assert merged(["A=1", "B=2", "AB=3"], ["B=x=y", "C="]) == ["A=1", "AB=3", "B=x=y", "C="]
+    assert merged([], ["A=1", "A=2"]) == ["A=1", "A=2"]
+}
+
+test "a machine remembers only what makes sense" {
+    for bad in ["A", "=1", "", "A=\0"] { assert (try sound(Setup { env: [bad.clone()] })).ok() is .None }
+    for bad in ["work", "a/b", "/a\0"] { assert (try sound(Setup { cwd: bad.clone() })).ok() is .None }
+    sound(Setup { env: ["A=", "B=1=2"], cwd: "/work", ports: [80], ttl_s: 60 })?
+    assert (try sound(Setup { ports: [mitosis.wire.PORT] })).ok() is .None
+}
+
+test "what is left out comes from the snapshot" {
+    let s = Setup { env: ["A=1", "B=2"], cwd: "/w", ports: [80], internet: true, ttl_s: 9 }
+    let c = Create { env: ["B=3"] }
+    let r = settled(mut c, s)?
+    assert (c.ports ?? [])[0].guest == 80 && c.internet == .Some(true) && c.ttl_s == .Some(9)
+    assert r.env == ["A=1", "B=3"] && r.cwd == "/w" && r.internet
+    let c = Create { ports: .Some([]), internet: .Some(false), ttl_s: .Some(0), cwd: "/x" }
+    let r = settled(mut c, s)?
+    assert (c.ports ?? [mitosis.keeper.Port { guest: 1 }]).len() == 0 && c.internet == .Some(false) && c.ttl_s == .Some(0)
+    assert r.cwd == "/x" && !r.internet && r.ttl_s == 0 && r.ports.len() == 0
+}
+
+test "a slip in a recipe is refused" {
+    assert (try recipe(std.json.Value.parse("{\"step\": []}")?)).ok() is .None
+    assert (try recipe(std.json.Value.parse("{\"steps\": 1}")?)).ok() is .None
+    assert (try recipe(std.json.Value.parse("[]")?)).ok() is .None
+    assert recipe(std.json.Value.parse("{\"about\": \"x\", \"steps\": [\"true\"], \"ports\": [80]}")?)?.steps == ["true"]
+}

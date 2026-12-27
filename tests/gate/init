@@ -1,0 +1,14 @@
+#!/bin/sh
+export PATH=/bin
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+stty -echo
+echo READY_GATE
+case "$(cat /proc/cmdline)" in *serialflood*) base64 /dev/zero | head -c 65536 >/dev/ttyS0;; *autostop*) reboot -f;; esac
+while read -r line; do
+ echo BEGIN_GATE
+ eval "$line" 2>&1
+ echo END_GATE:$?
+done

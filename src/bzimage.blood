@@ -1,0 +1,197 @@
+namespace mitosis.machine
+
+// Keep the serial port, ACPI and devices on separate PIC inputs.
+pub fn pic_irq(spi: u32) -> u64 {
+    if spi == BALLOON_SPI { return 8 }
+    // IOAPIC pins 16..23 serve seven additional NICs and entropy.
+    let lines: [u64; 22] = [0, 4, 9, 5, 6, 7, 10, 11, 12, 13, 14, 15, 3, 16, 17, 18, 19, 0, 20, 21, 22, 23]
+    lines[spi.to_u64()]
+}
+
+priv fn boot_x86(b: Boot, mem: u64, cpu: mitosis.host.Vcpu, disks: u64, net: u64, vsock: bool, rng: bool, balloon: bool)
+    needs { mitosis.host.Cpu, mitosis.host.Libc } fails { Error, mitosis.host.Refused } {
+    let low_ram = std.num.min(b.ram, mitosis.virtio.LOW_RAM)
+    let args = std.bytes.Bytes.new()
+    let split = b.cmdline.find(" -- ") catch { _e => b.cmdline.len() }
+    args.push_str(b.cmdline[..split])
+    let before = b.cmdline[..split].clone()
+    if !before.split(" ").contains("pci=off") { args.push_str(" pci=off") }
+    args.push_str(b.cmdline[split..])
+    if args.len() >= 2048 { fail .TooSmall }
+    let _ = mitosis.host.Libc.copy_in(mem + 0x20000, args.view_of(), args.len())
+    // Hint only on a fresh x86 Linux boot. Leave sparse firmware space and
+    // file-backed snapshot copies alone. Older kernels may reject the hint.
+    let low = if b.kernel.entry == 0 { b.kernel.offset } else { b.kernel.segments[0].at }
+    let aligned = (low + 2 * MB - 1) / (2 * MB) * (2 * MB)
+    if aligned < b.ram { let _ = mitosis.host.Libc.advise(mem + aligned, b.ram - aligned, 14) }
+    let image = b.kernel.bytes.view_of()
+    let pc = b.kernel.entry
+    if pc == 0 {
+        let skip = (image[0x1f1].to_u64() + 1) * 512
+        let _ = mitosis.host.Libc.copy_in(mem + b.kernel.offset, image[skip..], image.len() - skip)
+        pc = b.kernel.offset + 512
+    } else {
+        for s in b.kernel.segments {
+            if s.length > 0 { let _ = mitosis.host.Libc.copy_in(mem + s.at, image[s.start..s.start+s.length], s.length) }
+        }
+    }
+    let initrd = (low_ram - b.initrd.len()) / 4096 * 4096
+    let _ = mitosis.host.Libc.copy_in(mem + initrd, b.initrd, b.initrd.len())
+    let z = mem + 0x10000
+    if b.kernel.entry == 0 {
+        let _ = mitosis.host.Libc.copy_in(z + 0x1f1, image[0x1f1..0x268], 0x77)
+    } else {
+        let _ = mitosis.host.Libc.copy_words(z + 0x1fe, [0x5372_6448_0000_aa55], 8)
+        let _ = mitosis.host.Libc.copy_words(z + 0x238, [2048], 4)
+    }
+    let _ = mitosis.host.Libc.copy_in(z + 0x210, [255], 1)
+    let _ = mitosis.host.Libc.copy_words(z + 0x214, [b.kernel.offset], 4)
+    let _ = mitosis.host.Libc.copy_words(z + 0x218, [initrd | (b.initrd.len() << 32)], 8)
+    let _ = mitosis.host.Libc.copy_words(z + 0x228, [0x20000], 4)
+    let _ = mitosis.host.Libc.copy_in(z + 0x1e8, [if b.ram > low_ram { 3 } else { 2 }], 1)
+    let _ = mitosis.host.Libc.copy_words(z + 0x2d0, [0, 0x9fc00, 1], 20)
+    let _ = mitosis.host.Libc.copy_words(z + 0x2e4, [MB, low_ram - MB, 1], 20)
+    if b.ram > low_ram {
+        let _ = mitosis.host.Libc.copy_words(z + 0x2f8, [mitosis.virtio.HIGH_RAM, b.ram - low_ram, 1], 20)
+    }
+    let _ = mitosis.host.Libc.copy_words(mem + 0x9000, [0xa003], 8)
+    let _ = mitosis.host.Libc.copy_words(mem + 0xa000, [0xb003, 0xc003, 0xd003, 0xe003], 32)
+    for i in 0..2048u64 { let _ = mitosis.host.Libc.copy_words(mem + 0xb000 + i * 8, [i * 2 * MB + 0x83], 8) }
+    acpi(mem,b.cpus,disks,net,vsock,rng,balloon)
+    mitosis.host.Cpu.start(cpu, pc, 0x10000)?
+}
+
+// ACPI table checksum.
+priv fn checksum(mut bytes: [u8], at: u64) {
+    let sum: u64 = 0
+    for b in bytes { sum += b.to_u64() }
+    bytes[at] = ((256 - (sum & 255)) & 255).to_u8()
+}
+
+priv fn table(name: str, length: u32, revision: u8) -> std.bytes.Bytes {
+    let t = std.bytes.Bytes.new()
+    t.push_str(name)
+    t.push_u32_le(length)
+    t.push_byte(revision)
+    t.push_byte(0)
+    t.push_str("MITOSIMITOSIS ")
+    t.push_u32_le(1)
+    t.push_str("BLOD")
+    t.push_u32_le(1)
+    t
+}
+
+priv fn acpi(mem: u64, count: u64, disks: u64, net: u64, vsock: bool, rng: bool, balloon: bool) needs { mitosis.host.Libc } {
+    let root = std.bytes.Bytes.new()
+    root.push_str("RSD PTR ")
+    root.push_byte(0)
+    root.push_str("MITOSI")
+    root.push_byte(0)
+    root.push_u32_le(0xe0100)
+    let rsdp = root.into_vec()
+    checksum(mut rsdp, 8)
+    let _ = mitosis.host.Libc.copy_in(mem + 0xe0000, rsdp, 20)
+    let pointers = table("RSDT", 44, 1)
+    pointers.push_u32_le(0xe0200)
+    pointers.push_u32_le(0xe1000)
+    let rsdt = pointers.into_vec()
+    checksum(mut rsdt, 9)
+    let _ = mitosis.host.Libc.copy_in(mem + 0xe0100, rsdt, 44)
+    // One LAPIC per vCPU and the in-kernel IOAPIC. Route the legacy PIT to GSI 2.
+    let apic = table("APIC", 66 + count.to_u32()*8, 5)
+    apic.push_u32_le(0xfee0_0000)
+    apic.push_u32_le(1)
+    for i in 0..count { apic.push_bytes([0, 8, i.to_u8(), i.to_u8(), 1, 0, 0, 0]) }
+    apic.push_bytes([1, 12, count.to_u8(), 0])
+    apic.push_u32_le(0xfec0_0000)
+    apic.push_u32_le(0)
+    apic.push_bytes([2, 10, 0, 0, 2, 0, 0, 0, 0, 0])
+    let madt = apic.into_vec()
+    checksum(mut madt, 9)
+    let _ = mitosis.host.Libc.copy_in(mem + 0xe1000, madt, madt.len())
+    let fixed = table("FACP", 276, 6)
+    for _i in 36..276u64 { fixed.push_byte(0) }
+    let f = fixed.into_vec()
+    f[41] = 4
+    f[42] = 14
+    f[46] = 9
+    f[57] = 6
+    f[64] = 4
+    f[65] = 6
+    f[80] = 8
+    f[81] = 6
+    f[92] = 2
+    f[88] = 4
+    f[89] = 2
+    f[109] = 0x21  // Legacy devices, no CMOS RTC. Ports 0x70 and 0x71 are absent.
+    f[141] = 4
+    f[142] = 14
+    checksum(mut f, 9)
+    let _ = mitosis.host.Libc.copy_in(mem + 0xe0200, f, 276)
+    let body = std.bytes.Bytes.new()
+    // Name (_S5_, Package () { 5, 5 })
+    body.push_bytes([8, 95, 83, 53, 95, 18, 6, 2, 10, 5, 10, 5])
+    // Device (VGID) under _SB. ADDR holds the two halves of its physical address.
+    body.push_bytes([0x10, 62])
+    body.push_str("_SB_")
+    body.push_bytes([0x5b, 0x82, 55])
+    body.push_str("VGID")
+    body.push_byte(8)
+    body.push_str("_HID")
+    body.push_byte(13)
+    body.push_str("QEMUVGID")
+    body.push_bytes([0, 8])
+    body.push_str("_CID")
+    body.push_byte(13)
+    body.push_str("VM_GEN_COUNTER")
+    body.push_bytes([0, 8])
+    body.push_str("ADDR")
+    body.push_bytes([18, 8, 2, 12, 0, 0, 0, 224, 0])
+    // Scope (_GPE) { Method (_E00) { Notify (VGID, 0x80) } }
+    body.push_bytes([0x10, 25])
+    body.push_str("_GPE")
+    body.push_bytes([0x14, 19])
+    body.push_str("_E00")
+    body.push_bytes([0, 0x86, 0x5c, 0x2e])
+    body.push_str("_SB_VGID")
+    body.push_bytes([10, 128])
+    // Enumerate MMIO via ACPI even when CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES is off.
+    for i in 0..disks { virtio_acpi(mut body,i,0xcc00_0000 + i*4096,pic_irq(disk_spi(i))) }
+    for i in 0..net {
+        virtio_acpi(mut body,if i == 0 { 8 } else { 10+i },0xcc10_0000+i*4096,pic_irq(net_spi(i)))
+    }
+    if rng { virtio_acpi(mut body,18,0xcc30_0000,pic_irq(RNG_SPI)) }
+    if balloon { virtio_acpi(mut body,10,0xcc40_0000,8) }
+    if vsock { virtio_acpi(mut body,9,0xcc20_0000,7) }
+    let aml = table("DSDT", (36 + body.len()).to_u32(), 2)
+    aml.push_bytes(body.view_of())
+    let dsdt = aml.into_vec()
+    checksum(mut dsdt, 9)
+    let _ = mitosis.host.Libc.copy_in(mem + 0xe0400, dsdt, dsdt.len())
+}
+
+priv fn virtio_acpi(mut body: std.bytes.Bytes, id: u64, addr: u64, irq: u64) {
+    // Scope (_SB) with one LNRO0005 device. Memory32Fixed, ExtendedInterrupt, EndTag.
+    let dev = std.bytes.Bytes.new()
+    dev.push_str("VMM")
+    dev.push_byte(if id < 10 { 48 + id.to_u8() } else { 55 + id.to_u8() })
+    dev.push_byte(8)
+    dev.push_str("_HID")
+    dev.push_byte(13)
+    dev.push_str("LNRO0005")
+    dev.push_bytes([0,8])
+    dev.push_str("_UID")
+    dev.push_bytes([10,id.to_u8(),8])
+    dev.push_str("_CRS")
+    dev.push_bytes([17,26,10,23,0x86,9,0,1])
+    dev.push_u32_le(addr.to_u32())
+    dev.push_u32_le(4096)
+    dev.push_bytes([0x89,6,0,1,1])
+    dev.push_u32_le(irq.to_u32())
+    dev.push_bytes([0x79,0])
+    let size = dev.len()+9
+    body.push_bytes([16,(64 | (size & 15)).to_u8(),(size >> 4).to_u8()])
+    body.push_str("_SB_")
+    body.push_bytes([0x5b,0x82,(dev.len()+1).to_u8()])
+    body.push_bytes(dev.view_of())
+}

@@ -1,0 +1,137 @@
+namespace mitosis.net
+
+priv fn signed_token(authority: [u8], payload: str) -> str {
+    let mac = std.crypto.HmacSha256.new(authority)
+    mac.update(std.bytes.of_str(payload))
+    let out = std.bytes.Bytes.new()
+    out.push_str(payload)
+    out.push_byte('.')
+    for x in mac.finish() { out.push_hex(x.to_u64(), 2, .Lower) }
+    out.to_str() catch { _e => "" }
+}
+
+priv fn valid_token(authority: [u8], token: str, now: u64) -> bool {
+    if token.len() > 160 { return false }
+    let parts = token.split(".")
+    if parts.len() != 3 { return false }
+    let expiry = std.num.parse_u64(parts[0]) catch { _e => return false }
+    if expiry <= now { return false }
+    let expected = signed_token(authority, "${parts[0]}.${parts[1]}")
+    if expected.len() != token.len() { return false }
+    let diff: u8 = 0
+    for i in 0..token.len() { diff = diff | (token.byte(i) ^ expected.byte(i)) }
+    diff == 0
+}
+
+
+pub struct Metadata {
+    pub stats: mitosis.stats.Data = mitosis.stats.Data {}
+    pub address: u32 = 0
+    pub v2: bool = false
+    pub data: str = "null"
+    pub authority: [u8; 32] = [0; 32]
+}
+
+priv fn response(status: str, body: str, json: bool) -> str {
+    let kind = if json { "application/json" } else { "text/plain" }
+    "HTTP/1.1 $status\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn Metadata.request(mut m: Metadata, text: str) -> str needs { mitosis.host.Host } {
+    let lines = text.split("\r\n")
+    let first = lines[0].split(" ")
+    let bad = response("400 Bad Request", "Invalid request.", false)
+    if first.len() != 3 { return bad }
+    let path = first[1].clone()
+    if path.starts_with("http://") {
+        let i: u64 = 7
+        while i < path.len() && path.byte(i) != '/' { i += 1 }
+        if i == 7 || i == path.len() { return bad }
+        path = path[i..].clone()
+    }
+    if !path.starts_with("/") { return bad }
+    let supplied = false
+    let json = false
+    let token = ""
+    let ttl: u64 = 0
+    let ttl_header = ""
+    let forwarded = false
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        if line == "" { break }
+        let at: u64 = 0
+        while at < line.len() && line.byte(at) != ':' { at += 1 }
+        if at == line.len() { return bad }
+        let value = line[at + 1..].trim()
+        let header = std.text.ascii_lower_str(line[..at].clone())
+        match header {
+            "accept" => { json = value == "application/json" }
+            "x-metadata-token" | "x-aws-ec2-metadata-token" => { supplied = true; token = value.clone() }
+            "x-metadata-token-ttl-seconds" | "x-aws-ec2-metadata-token-ttl-seconds" => { ttl_header = header.clone(); ttl = std.num.parse_u64(value) catch { _e => return bad } }
+            "x-forwarded-for" => { forwarded = true }
+            _ => ()
+        }
+    }
+    let now = mitosis.host.Os.micros()
+    if first[0] == "PUT" {
+        if path != "/latest/api/token" { return response("404 Not Found", "Resource not found.", false) }
+        if forwarded || ttl == 0 || ttl > 21600 { return bad }
+        let raw: [u8; 32] = [0; 32]
+        mitosis.host.Os.random(mut raw)
+        let b = std.bytes.Bytes.new()
+        for x in raw { b.push_hex(x.to_u64(), 2, .Lower) }
+        let nonce = b.to_str() catch { _e => return bad }
+        let key = signed_token(m.authority, "${now + ttl * 1000000}.$nonce")
+        return "HTTP/1.1 200 OK\r\n$ttl_header: $ttl\r\nContent-Type: text/plain\r\nContent-Length: ${key.len()}\r\nConnection: close\r\n\r\n$key"
+    }
+    if first[0] != "GET" { return response("405 Method Not Allowed", "", false) }
+    if !supplied {
+        m.stats.inc("rx_no_token")
+        if m.v2 { return response("401 Unauthorized", "No MMDS token provided. Use `X-metadata-token` or `X-aws-ec2-metadata-token` header to specify the session token.", false) }
+    } else if !valid_token(m.authority, token, now) {
+        m.stats.inc("rx_invalid_token")
+        if m.v2 { return response("401 Unauthorized", "MMDS token not valid.", false) }
+    }
+    let v = std.json.Value.parse_bytes(std.bytes.of_str(m.data)) catch { _e => return bad }
+    for key in path.split("/") {
+        if key == "" { continue }
+        let .Some(child) = v.get_view(key) else { return response("404 Not Found", "Resource not found.", false) }
+        let next = child.to_owned()
+        v = next
+    }
+    if json { return response("200 OK", std.json.encode(v), true) }
+    if v.as_str() is .Some(s) { return response("200 OK", s, false) }
+    if v is .Object { keys, values } {
+        let names: Vec<str> = []
+        for i in 0..keys.len() {
+            names.push(if values[i] is .Object { .. } { "${keys[i]}/" } else { keys[i].clone() })
+        }
+        return response("200 OK", std.text.join(names, "\n"), false)
+    }
+    response("501 Not Implemented", "Unsupported value type.", false)
+}
+
+fn Metadata.exchange(mut m: Metadata, mut f: Flow) needs { mitosis.host.Host } {
+    if f.down_ended { return }
+    let b = f.up.view_of()
+    let end: u64 = 0
+    while end + 4 <= b.len() && !b[end..end + 4].eq(b"\r\n\r\n") { end += 1 }
+    if end + 4 > b.len() && b.len() < 16384 && !f.up_ended { return }
+    let text = std.text.from_utf8_slice(b) catch { _e => "" }
+    let reply = if b.len() > 16384 { response("400 Bad Request", "", false) } else { m.request(text) }
+    m.stats.inc("tx_count")
+    f.down.push_str(reply)
+    f.down_ended = true
+    f.up.clear()
+    f.up_shut = true
+}
+
+test "tokens survive later issues and expire at the deadline" {
+    let key: [u8; 32] = [1; 32]
+    let other: [u8; 32] = [2; 32]
+    let first = signed_token(key, "500.first")
+    for i in 0..300 { assert valid_token(key, signed_token(key, "500.$i"), 499) }
+    assert valid_token(key, first, 499)
+    assert !valid_token(key, first, 500)
+    assert !valid_token(other, first, 499)
+}

@@ -1,0 +1,141 @@
+/// Host sockets.
+namespace mitosis.sock
+
+/// An internet address, as the system wants it.
+pub fn address(ip: u32, port: u16) -> Vec<u8> needs { mitosis.host.Os } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(mitosis.host.Os.numbers().internet)
+    b.push_u16_be(port)
+    b.push_u32_be(ip)
+    b.push_u64_le(0)
+    b.into_vec()
+}
+
+/// A socket that never waits, and never kills the process by a write to a closed one.
+priv fn prepare(fd: i32) needs { mitosis.host.Host } {
+    let n = mitosis.host.Os.numbers()
+    let _ = mitosis.host.Libc.fcntl(fd, 4, n.nonblock)
+    let _ = mitosis.host.Libc.fcntl(fd, 2, 1)
+    if n.no_pipe != 0 { let _ = mitosis.host.Libc.set_option(fd, n.sol_socket, n.no_pipe, [1], 4) }
+}
+
+pub fn open(stream: bool) -> Option<i32> needs { mitosis.host.Host } {
+    let fd = mitosis.host.Libc.socket(2, if stream { 1 } else { 2 }, 0)
+    if fd < 0 { return .None }
+    prepare(fd)
+    if stream { let _ = mitosis.host.Libc.set_option(fd, 6, 1, [1], 4) }
+    .Some(fd)
+}
+
+/// Listens on this computer only.
+pub fn listen(port: u16) -> Option<i32> needs { mitosis.host.Host } {
+    let fd = open(true)?
+    let n = mitosis.host.Os.numbers()
+    let _ = mitosis.host.Libc.set_option(fd, n.sol_socket, n.reuse, [1], 4)
+    if mitosis.host.Libc.bind(fd, address(0x7f00_0001, port)) != 0 || mitosis.host.Libc.listen(fd, 128) != 0 {
+        let _ = mitosis.host.Libc.close(fd)
+        return .None
+    }
+    .Some(fd)
+}
+
+/// `.None` if the path does not fit, which is why they are kept relative and short.
+priv fn file_address(path: str) -> Option<Vec<u8>> needs { mitosis.host.Os } {
+    if path.len() > 100 { return .None }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(mitosis.host.Os.numbers().file)
+    b.push_str(path)
+    b.resize(106, 0)
+    .Some(b.into_vec())
+}
+
+/// Socket files may start with room for only 8 KB, which would wake the machine for every 8 KB.
+priv fn widen(fd: i32) needs { mitosis.host.Host } {
+    let n = mitosis.host.Os.numbers()
+    for option in [n.send_room, n.receive_room] { let _ = mitosis.host.Libc.set_option(fd, n.sol_socket, option, [1 << 20], 4) }
+}
+
+/// Listens on a new socket file.
+pub fn listen_file(path: str) -> Option<i32> needs { mitosis.host.Host } {
+    let at = file_address(path)?
+    let fd = mitosis.host.Libc.socket(1, 1, 0)
+    if fd < 0 { return .None }
+    prepare(fd)
+    // Accepted connections inherit this.
+    widen(fd)
+    if mitosis.host.Libc.bind(fd, at) != 0 || mitosis.host.Libc.listen(fd, 128) != 0 {
+        let _ = mitosis.host.Libc.close(fd)
+        return .None
+    }
+    .Some(fd)
+}
+
+/// Connects to a socket file. The result waits, unlike the others here.
+pub fn connect_file(path: str) -> Option<i32> needs { mitosis.host.Host } {
+    let at = file_address(path)?
+    let fd = mitosis.host.Libc.socket(1, 1, 0)
+    if fd < 0 { return .None }
+    prepare(fd)
+    let _ = mitosis.host.Libc.fcntl(fd, 4, 0)
+    widen(fd)
+    if mitosis.host.Libc.connect(fd, at) != 0 {
+        let _ = mitosis.host.Libc.close(fd)
+        return .None
+    }
+    .Some(fd)
+}
+
+/// Only a stale socket proves the listener is gone.
+pub fn refused(path: str) -> bool needs { mitosis.host.Host } {
+    let .Some(at) = file_address(path) else { return false }
+    let fd = mitosis.host.Libc.socket(1, 1, 0)
+    if fd < 0 { return false }
+    defer { let _ = mitosis.host.Libc.close(fd) }
+    prepare(fd)
+    return mitosis.host.Libc.connect(fd, at) != 0 && mitosis.host.Os.errno() == mitosis.host.Os.numbers().refused
+}
+
+/// The same without ever waiting: a listener that is too busy to answer counts as none.
+pub fn reach_file(path: str) -> Option<i32> needs { mitosis.host.Host } {
+    let at = file_address(path)?
+    let fd = mitosis.host.Libc.socket(1, 1, 0)
+    if fd < 0 { return .None }
+    prepare(fd)
+    widen(fd)
+    if mitosis.host.Libc.connect(fd, at) != 0 {
+        let _ = mitosis.host.Libc.close(fd)
+        return .None
+    }
+    .Some(fd)
+}
+
+/// Makes a socket wait, for at most `seconds` at a time.
+pub fn patient(fd: i32, seconds: i32) needs { mitosis.host.Host } {
+    let n = mitosis.host.Os.numbers()
+    let _ = mitosis.host.Libc.fcntl(fd, 4, 0)
+    for option in [n.send_time, n.receive_time] { let _ = mitosis.host.Libc.set_option(fd, n.sol_socket, option, [seconds, 0, 0, 0], 16) }
+}
+
+/// The port that a listener was given.
+pub fn port(fd: i32) -> u16 needs { mitosis.host.Host } {
+    let at: [u8; 16] = [0; 16]
+    let size: [u32; 1] = [16]
+    if mitosis.host.Libc.name(fd, mut at, mut size) == 0 { (at[2].to_u16() << 8) | at[3].to_u16() } else { 0 }
+}
+
+pub fn accept(fd: i32) -> Option<i32> needs { mitosis.host.Host } {
+    let got = mitosis.host.Libc.accept(fd, 0, 0)
+    if got < 0 { return .None }
+    prepare(got)
+    let _ = mitosis.host.Libc.set_option(got, 6, 1, [1], 4)
+    .Some(got)
+}
+
+/// Why a connect ended: 0 is success.
+pub fn outcome(fd: i32) -> i32 needs { mitosis.host.Host } {
+    let n = mitosis.host.Os.numbers()
+    let code: [i32; 1] = [0]
+    let size: [u32; 1] = [4]
+    if mitosis.host.Libc.get_option(fd, n.sol_socket, n.outcome, mut code, mut size) != 0 { return -1 }
+    code[0]
+}

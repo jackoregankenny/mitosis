@@ -1,0 +1,35 @@
+namespace mitosis.machine
+
+test "entropy used length stops at 64 KiB without resetting the queue" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, std.Unsafe } {
+        for size in [65535u64, 65536, 65537, 131072] {
+            let r = mitosis.virtio_tests.ram()?
+            let d = entropy()
+            mitosis.virtio_tests.accept(mut d, r, 0)
+            mitosis.virtio_tests.start(mut d, r, 0, 0, 8)
+            mitosis.virtio_tests.entry(r, 0, 0, 0x40010000, size, 2, 0)
+            std.ffi.MutPtr.from_raw<u16>(r.host + 4096).write_at(1, 1)
+            random_bytes(mut d, r)
+            assert d.live() && d.queues[0].given == 1
+            assert std.ffi.Ptr.from_raw<u32>(r.host + 8192).read_at(2).to_u64() == std.num.min(size, 65536)
+            assert std.ffi.Ptr.from_raw<u8>(r.host + 131072).read_at(0) == 0
+        }
+    }
+}
+
+test "the entropy limiter charges only the bytes that were served" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, std.Unsafe } {
+        let r = mitosis.virtio_tests.ram()?
+        let d = entropy()
+        d.limit.update(mitosis.limits.Config { bandwidth: .Some(mitosis.limits.Bucket { size: 131072, refill_time: 3_600_000, one_time_burst: .None }) })
+        mitosis.virtio_tests.accept(mut d, r, 0)
+        mitosis.virtio_tests.start(mut d, r, 0, 0, 8)
+        // Each asks for 128 KiB and gets 64, so two fit and the third waits.
+        for i in 0..3u64 { mitosis.virtio_tests.entry(r, 0, i, 0x40010000, 131072, 2, 0) }
+        let ring = std.ffi.MutPtr.from_raw<u16>(r.host + 4096)
+        for i in 0..3u64 { ring.write_at(2 + i, i.to_u16()) }
+        ring.write_at(1, 3)
+        random_bytes(mut d, r)
+        assert d.queues[0].given == 2 && d.limit.blocked && d.pending == 1
+    }
+}

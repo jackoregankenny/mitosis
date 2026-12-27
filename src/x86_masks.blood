@@ -1,0 +1,77 @@
+/// Register masks from Firecracker v1.19.0, src/vmm/src/cpu_config/x86_64/static_cpu_templates.
+/// Copyright Amazon.com, Inc. or its affiliates. Apache-2.0.
+namespace mitosis.templates
+
+pub fn x86(name: str) -> Profile {
+    let p = Profile { name: name.clone() }
+    match name {
+        "C3" => {
+            p.leaves.push(Leaf { leaf: 0x1, sub: 0x0, flags: 0, slot: 0, bits: Bits { mask: 0xfff3fff, value: 0x306e4 } })
+            p.leaves.push(Leaf { leaf: 0x1, sub: 0x0, flags: 0, slot: 2, bits: Bits { mask: 0x40dd3c, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x1, sub: 0x0, flags: 0, slot: 3, bits: Bits { mask: 0xa8641080, value: 0x1080 } })
+            p.leaves.push(Leaf { leaf: 0x7, sub: 0x0, flags: 1, slot: 1, bits: Bits { mask: 0xffafdd3c, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x7, sub: 0x0, flags: 1, slot: 2, bits: Bits { mask: 0x4041481e, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x7, sub: 0x0, flags: 1, slot: 3, bits: Bits { mask: 0xc, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0xd, sub: 0x0, flags: 1, slot: 0, bits: Bits { mask: 0x2f8, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0xd, sub: 0x1, flags: 1, slot: 0, bits: Bits { mask: 0xe, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x80000001, sub: 0x0, flags: 0, slot: 2, bits: Bits { mask: 0x120, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x80000001, sub: 0x0, flags: 0, slot: 3, bits: Bits { mask: 0x4000000, value: 0x0 } })
+        }
+        "T2" => {
+            p.leaves.push(Leaf { leaf: 0x1, sub: 0x0, flags: 0, slot: 0, bits: Bits { mask: 0xfff3fff, value: 0x306f2 } })
+            p.leaves.push(Leaf { leaf: 0x1, sub: 0x0, flags: 0, slot: 2, bits: Bits { mask: 0x4cdfc, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x1, sub: 0x0, flags: 0, slot: 3, bits: Bits { mask: 0xe8641080, value: 0x1080 } })
+            p.leaves.push(Leaf { leaf: 0x7, sub: 0x0, flags: 1, slot: 1, bits: Bits { mask: 0xffefda14, value: 0x200 } })
+            p.leaves.push(Leaf { leaf: 0x7, sub: 0x0, flags: 1, slot: 2, bits: Bits { mask: 0x40415f5e, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x7, sub: 0x0, flags: 1, slot: 3, bits: Bits { mask: 0x11c, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0xd, sub: 0x0, flags: 1, slot: 0, bits: Bits { mask: 0x2f8, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0xd, sub: 0x1, flags: 1, slot: 0, bits: Bits { mask: 0xe, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x80000001, sub: 0x0, flags: 0, slot: 2, bits: Bits { mask: 0x20000100, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x80000001, sub: 0x0, flags: 0, slot: 3, bits: Bits { mask: 0x4000000, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x80000008, sub: 0x0, flags: 0, slot: 1, bits: Bits { mask: 0x200, value: 0x0 } })
+        }
+        "T2S" => {
+            p.leaves.push(Leaf { leaf: 0x1, sub: 0x0, flags: 0, slot: 0, bits: Bits { mask: 0xfff3fff, value: 0x306f2 } })
+            p.leaves.push(Leaf { leaf: 0x1, sub: 0x0, flags: 0, slot: 2, bits: Bits { mask: 0x4cdfc, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x1, sub: 0x0, flags: 0, slot: 3, bits: Bits { mask: 0xe8641080, value: 0x1080 } })
+            p.leaves.push(Leaf { leaf: 0x7, sub: 0x0, flags: 1, slot: 1, bits: Bits { mask: 0xffefda14, value: 0x200 } })
+            p.leaves.push(Leaf { leaf: 0x7, sub: 0x0, flags: 1, slot: 2, bits: Bits { mask: 0x40415f5e, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x7, sub: 0x0, flags: 1, slot: 3, bits: Bits { mask: 0x11c, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0xd, sub: 0x0, flags: 1, slot: 0, bits: Bits { mask: 0x2f8, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0xd, sub: 0x1, flags: 1, slot: 0, bits: Bits { mask: 0xe, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x80000001, sub: 0x0, flags: 0, slot: 2, bits: Bits { mask: 0x20000100, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x80000001, sub: 0x0, flags: 0, slot: 3, bits: Bits { mask: 0x4000000, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x80000008, sub: 0x0, flags: 0, slot: 1, bits: Bits { mask: 0x200, value: 0x0 } })
+            p.regs.push(Register { addr: 0x10a, bits: Bits { mask: 0xffffffffffffffff, value: 0xc0a0c4c } })
+        }
+        "T2CL" => {
+            p.leaves.push(Leaf { leaf: 0x1, sub: 0x0, flags: 0, slot: 0, bits: Bits { mask: 0xfff3fff, value: 0x306f2 } })
+            p.leaves.push(Leaf { leaf: 0x1, sub: 0x0, flags: 0, slot: 2, bits: Bits { mask: 0x4cdfc, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x1, sub: 0x0, flags: 0, slot: 3, bits: Bits { mask: 0xe8641080, value: 0x1080 } })
+            p.leaves.push(Leaf { leaf: 0x7, sub: 0x0, flags: 1, slot: 1, bits: Bits { mask: 0xffefda14, value: 0x200 } })
+            p.leaves.push(Leaf { leaf: 0x7, sub: 0x0, flags: 1, slot: 2, bits: Bits { mask: 0x40415f5e, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x7, sub: 0x0, flags: 1, slot: 3, bits: Bits { mask: 0x11c, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0xd, sub: 0x0, flags: 1, slot: 0, bits: Bits { mask: 0x2f8, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0xd, sub: 0x1, flags: 1, slot: 0, bits: Bits { mask: 0xe, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x80000001, sub: 0x0, flags: 0, slot: 2, bits: Bits { mask: 0x200001c0, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x80000001, sub: 0x0, flags: 0, slot: 3, bits: Bits { mask: 0x7c00000, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x80000008, sub: 0x0, flags: 0, slot: 1, bits: Bits { mask: 0x200, value: 0x0 } })
+            p.regs.push(Register { addr: 0x10a, bits: Bits { mask: 0xffffffffe2f51e00, value: 0x0 } })
+        }
+        "T2A" => {
+            p.leaves.push(Leaf { leaf: 0x1, sub: 0x0, flags: 0, slot: 0, bits: Bits { mask: 0xfff3fff, value: 0x306f2 } })
+            p.leaves.push(Leaf { leaf: 0x1, sub: 0x0, flags: 0, slot: 2, bits: Bits { mask: 0x4cdfc, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x1, sub: 0x0, flags: 0, slot: 3, bits: Bits { mask: 0xe8641080, value: 0x1080 } })
+            p.leaves.push(Leaf { leaf: 0x7, sub: 0x0, flags: 1, slot: 1, bits: Bits { mask: 0xffefda14, value: 0x200 } })
+            p.leaves.push(Leaf { leaf: 0x7, sub: 0x0, flags: 1, slot: 2, bits: Bits { mask: 0x40415f5e, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x7, sub: 0x0, flags: 1, slot: 3, bits: Bits { mask: 0x11c, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0xd, sub: 0x0, flags: 1, slot: 0, bits: Bits { mask: 0x2f8, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0xd, sub: 0x1, flags: 1, slot: 0, bits: Bits { mask: 0xe, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x80000001, sub: 0x0, flags: 0, slot: 2, bits: Bits { mask: 0x200001c4, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x80000001, sub: 0x0, flags: 0, slot: 3, bits: Bits { mask: 0x6400000, value: 0x0 } })
+            p.leaves.push(Leaf { leaf: 0x80000008, sub: 0x0, flags: 0, slot: 1, bits: Bits { mask: 0x1c0205, value: 0x1c0004 } })
+        }
+        _ => {}
+    }
+    p
+}

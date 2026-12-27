@@ -1,0 +1,376 @@
+/// A virtio balloon: how memory comes back from a guest. It does so in two ways.
+///
+/// The guest reports what it has freed, without being asked, and carries on using it whenever it likes.
+/// And the host can ask for memory: the guest puts pages into the balloon, and does not touch them until it takes them out.
+///
+/// Returned host pages are replaced with anonymous zero pages.
+namespace mitosis.balloon
+
+/// The guest counts in pages of 4 KB. The host can only take back `HOST` at once, on Apple silicon.
+pub const PAGE: u64 = 4096
+priv const HOST: u64 = 16384
+
+priv const STATS: u64 = 1 << 1
+/// The guest may take pages out by itself before it runs out of memory, which is better than ending a program.
+priv const RELIEF: u64 = 1 << 2
+priv const REPORTS: u64 = 1 << 5
+
+/// Pages named by one request. Linux names 256.
+priv const NAMED: u64 = 1024
+
+/// What a guest says about its memory, in bytes. It may lie.
+@derive(Copy, std.Eq, std.Show)
+pub struct Told {
+    pub total: u64 = 0
+    pub free: u64 = 0
+    /// What programs could still get without swapping: free memory, and caches that can go.
+    pub available: u64 = 0
+    /// How many times it has said something, and when it last did, by `Os.micros`.
+    pub times: u64 = 0
+    pub at: u64 = 0
+}
+
+pub struct Balloon {
+    pub device: mitosis.virtio.Device
+    /// One bit for each page of the guest that is in the balloon, and how many are.
+    pub discarded: Vec<u8>
+    pub features: u64 = 38
+    pub command: u32 = 0
+    pub last: u32 = 0
+    pub reply: Option<u32> = .None
+    pub ack: bool = true
+    pub figures: [u64; 16] = [0; 16]
+    priv complete: bool = false
+    priv remaining: u64 = 0
+    priv part: u64 = 0
+    priv offset: u64 = 0
+    pub tags: u64 = 0
+    priv inside: Vec<u64>
+    pub size: u64 = 0
+    pub actual: u32 = 0
+    pub cap: u64 = std.u64.MAX
+    pub rings: Vec<mitosis.virtio.Queue> = []
+    /// How many the host wants there.
+    pub target: u64 = 0
+    pub told: Told = Told {}
+    /// Bytes that were given back to the host, over and over.
+    pub returned: u64 = 0
+}
+
+pub fn Balloon.new(ram: u64) -> Balloon {
+    // What the host wants, and what the guest says it has given.
+    Balloon {
+        device: mitosis.virtio.Device.new(5, STATS | RELIEF | REPORTS, 0, 5, Vec.filled(12, 0))
+        discarded: Vec.filled(ram / HOST, 0)
+        inside: Vec.filled((ram / PAGE + 63) / 64, 0)
+    }
+}
+
+/// Gives back `len` bytes at `at` in guest memory, as far as they are whole pages of the host.
+priv fn Balloon.release(mut b: Balloon, ram: mitosis.virtio.Ram, base: i32, at: u64, len: u64) needs { mitosis.host.Cpu } fails { mitosis.host.Refused } {
+    let from = (at + HOST - 1) / HOST * HOST
+    let to = (at + len) / HOST * HOST
+    // A subrange of a huge page cannot be replaced. A pager would refill it.
+    if from >= to || base == -2 { return }
+    // A compacted run of adjacent PFNs can straddle the x86 hole.
+    if ram.base == 0 && from < mitosis.virtio.LOW_RAM && to > mitosis.virtio.LOW_RAM {
+        b.release(ram, base, from, mitosis.virtio.LOW_RAM - from)?
+        b.release(ram, base, mitosis.virtio.LOW_RAM, to - mitosis.virtio.LOW_RAM)?
+        return
+    }
+    let guest = ram.physical(from)
+    for q in b.rings { if overlaps(q, guest, guest + (to - from)) { return } }
+    for q in b.device.queues { if overlaps(q, guest, guest + (to - from)) { return } }
+    if base >= 0 { for i in from / HOST..to / HOST { b.discarded[i] = 1 } }
+    mitosis.host.Cpu.forget(mitosis.host.Window { host: ram.host + from, guest: guest, size: to - from, execute: true }, base, from)?
+    b.returned += to - from
+}
+
+priv fn overlaps(q: mitosis.virtio.Queue, from: u64, to: u64) -> bool {
+    if !q.ready { return false }
+    let n = q.size.to_u64()
+    for (start, bytes) in [(q.desc, n * 16), (q.avail, 6 + n * 2), (q.used, 6 + n * 8)] {
+        if from < start + bytes && to > start { return true }
+    }
+    false
+}
+
+/// Everything in the inflate or the deflate queue: lists of page numbers.
+priv fn Balloon.move_pages(mut b: Balloon, q: u64, ram: mitosis.virtio.Ram, base: i32)
+    needs { mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.virtio.Broken, mitosis.host.Refused } {
+    let any = false
+    let count = b.device.queues[q].waiting(ram)?
+    if count > 1 { b.device.pending = q + 1 }
+    for _slot in 0..std.num.min(count, 1) {
+        let c = b.device.queues[q].take_waiting(ram)?
+        // Pages of the host whose last part has just gone in.
+        let whole: Vec<u64> = []
+        let named: u64 = 0
+        for p in c.parts {
+            named += p.len / 4
+            if p.write || p.len % 4 != 0 || named > NAMED { fail mitosis.virtio.Broken { why: 40 } }
+            let list: Vec<u8> = Vec.filled(p.len, 0)
+            let _ = mitosis.host.Libc.copy_bytes(mut list, p.host, p.len)
+            let r = std.bytes.Reader.new(list)
+            while r.u32_le() is .Some(number) {
+                let at = number.to_u64() * PAGE
+                let .Some(host) = ram.find(at, PAGE) else { fail mitosis.virtio.Broken { why: 41 } }
+                let i = (host - ram.host) / PAGE
+                let bit: u64 = 1 << (i % 64)
+                let was = b.inside[i / 64] & bit != 0
+                if q == 0 && !was {
+                    b.inside[i / 64] = b.inside[i / 64] | bit
+                    b.size += 1
+                    if (b.inside[i / 64] >> (i % 64 / 4 * 4)) & 15 == 15 { whole.push(i / 4) }
+                }
+                if q == 1 && was {
+                    b.inside[i / 64] = b.inside[i / 64] & ~bit
+                    b.size -= 1
+                }
+            }
+        }
+        // Neighbours go together, which is many times cheaper than one by one.
+        whole.sort()
+        let i: u64 = 0
+        while i < whole.len() {
+            let n: u64 = 1
+            while i + n < whole.len() && whole[i + n] == whole[i] + n { n += 1 }
+            b.release(ram, base, whole[i] * HOST, n * HOST)?
+            i += n
+        }
+        b.device.queues[q].give(ram, c.head, 0)
+        any = true
+    }
+    if any && b.device.queues[q].publish(ram) { b.device.interrupt = b.device.interrupt | 1 }
+}
+
+/// What the guest has freed. It does not touch these pages until it has them back.
+priv fn Balloon.collect(mut b: Balloon, hint: bool, q: u64, ram: mitosis.virtio.Ram, base: i32)
+    needs { mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.virtio.Broken, mitosis.host.Refused } {
+    let any = false
+    let count = b.device.queues[q].waiting(ram)?
+    if b.remaining == 0 { b.remaining = count; b.complete = false }
+    if b.remaining > count { fail mitosis.virtio.Broken { why: 44 } }
+    let bytes: u64 = 32 << 20
+    let parts: u64 = 64
+    while b.remaining > 0 {
+        let c = b.device.queues[q].take_waiting(ram)?
+        if b.part >= c.parts.len() { fail mitosis.virtio.Broken { why: 45 } }
+        while b.part < c.parts.len() && bytes > 0 && parts > 0 {
+            let p = c.parts[b.part]
+            parts -= 1
+            if b.offset > p.len { fail mitosis.virtio.Broken { why: 46 } }
+            if hint && p.len == 4 {
+                if p.write { fail mitosis.virtio.Broken { why: 47 } }
+                let word: Vec<u8> = Vec.filled(4, 0)
+                let _ = mitosis.host.Libc.copy_bytes(mut word, p.host, 4)
+                let reader = std.bytes.Reader.new(word)
+                b.reply = reader.u32_le()
+                b.complete = (b.reply ?? 0) <= 1
+            } else if !hint || (b.command >= 2 && b.reply == .Some(b.command)) {
+                if !p.write { fail mitosis.virtio.Broken { why: 42 } }
+                let span = std.num.min(p.len - b.offset, bytes)
+                b.release(ram, base, p.host - ram.host + b.offset, span)?
+                bytes -= span
+                b.offset += span
+                if b.offset < p.len { break }
+            }
+            b.offset = 0
+            b.part += 1
+        }
+        if b.part != c.parts.len() {
+            b.device.queues[q].untake(1)
+            break
+        }
+        b.device.queues[q].give(ram, c.head, 0)
+        b.part = 0
+        b.remaining -= 1
+        any = true
+        if parts == 0 || bytes == 0 { break }
+    }
+    if b.remaining != 0 { b.device.pending = q + 1 } else if hint && b.complete && b.ack { b.set_command(1) }
+    if any && b.device.queues[q].publish(ram) { b.device.interrupt = b.device.interrupt | 1 }
+}
+
+/// Reads the guest's figures, and leaves the buffer they are in with the guest's others, to ask again with later.
+priv fn Balloon.listen(mut b: Balloon, ram: mitosis.virtio.Ram) needs { mitosis.host.Host, std.Unsafe } fails { mitosis.virtio.Broken } {
+    let .Some(c) = b.device.queues[2].take(ram)? else { return }
+    b.device.queues[2].untake(1)
+    let len = c.parts[0].len
+    if c.parts[0].write || len > 4096 { fail mitosis.virtio.Broken { why: 43 } }
+    let list: Vec<u8> = Vec.filled(len, 0)
+    let _ = mitosis.host.Libc.copy_bytes(mut list, c.parts[0].host, len)
+    let r = std.bytes.Reader.new(list)
+    let t = Told { times: b.told.times + 1, at: mitosis.host.Os.micros() }
+    while r.u16_le() is .Some(tag) {
+        let .Some(value) = r.u64_le() else { break }
+        if tag < 16 {
+            b.tags = b.tags | (1 << tag.to_u64())
+            b.figures[tag.to_u64()] = value
+        }
+        // Nothing is larger than the machine, which also keeps sums from overflowing.
+        let value = std.num.min(value, ram.size)
+        match tag {
+            4 => { t.free = value }
+            5 => { t.total = value }
+            6 => { t.available = value }
+            _ => ()
+        }
+    }
+    b.told = t
+}
+
+/// Asks the guest for its figures. They are in `told` once `told.times` has changed, if it answers.
+pub fn Balloon.ask(mut b: Balloon, ram: mitosis.virtio.Ram) needs { std.Unsafe } {
+    if !b.device.live() || !b.device.accepts(STATS) { return }
+    try {
+        let .Some(c) = b.device.queues[2].take(ram)? else { return }
+        b.device.queues[2].give(ram, c.head, 0)
+        if b.device.queues[2].publish(ram) { b.device.interrupt = b.device.interrupt | 1 }
+    } catch { mitosis.virtio.Broken { why } => {
+        let _ = why
+        b.device.fail_guest()
+    } }
+}
+
+/// Asks the guest to have `pages` in the balloon. It takes its time, and may not do it at all.
+pub fn Balloon.want(mut b: Balloon, pages: u64) {
+    b.target = std.num.min(pages, b.inside.len() * 64)
+    b.device.configure(0, b.target.to_u32(), true)
+}
+
+/// The guest says how much it has given. `size` is what counts.
+pub fn Balloon.claim(mut b: Balloon, value: u64) {
+    b.actual = (value & 0xffff_ffff).to_u32()
+    b.device.configure(4, b.actual, false)
+}
+
+/// The guest rang queue `q`. `base` is the file under its memory, or -1.
+pub fn Balloon.work(mut b: Balloon, q: u32, ram: mitosis.virtio.Ram, base: i32)
+    needs { mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.host.Refused } {
+    b.device.pending = 0
+    // Queues are numbered without those that the guest has no use for.
+    let stats = b.device.accepts(STATS)
+    let hints = b.device.accepts(8)
+    let first: u32 = if stats { 3 } else { 2 }
+    try {
+        if q < 2 { b.move_pages(q.to_u64(), ram, base)? } else if q == 2 && stats { b.listen(ram)? } else if hints && q == first {
+            b.collect(true, q.to_u64(), ram, base)?
+        } else if b.device.accepts(REPORTS) && q == first + (if hints { 1 } else { 0 }) {
+            b.collect(false, q.to_u64(), ram, base)?
+        }
+    } catch {
+        mitosis.virtio.Broken { why } => {
+            let _ = why
+            b.device.pending = 0
+            b.device.fail_guest()
+        }
+        mitosis.host.Refused { call, code } => fail mitosis.host.Refused { call, code }
+    }
+}
+
+/// The guest reset the device, and with that has everything back.
+pub fn Balloon.drop_all(mut b: Balloon) {
+    for i in 0..b.inside.len() { b.inside[i] = 0 }
+    b.remaining = 0
+    b.part = 0
+    b.offset = 0
+    b.size = 0
+    b.told = Told {}
+    b.claim(0)
+}
+
+/// A copy has the same pages in its balloon.
+pub fn Balloon.freeze(b: Balloon, mut out: std.bytes.Bytes) {
+    out.push_u64_le(b.cap)
+    out.push_u32_le(b.actual)
+    out.push_u64_le(b.features)
+    out.push_u32_le(b.command)
+    out.push_u32_le(b.last)
+    out.push_u64_le(if b.reply is .Some(v) { v.to_u64() } else { std.u64.MAX })
+    out.push_byte(if b.ack { 1 } else { 0 })
+    // Version 1 has sixteen counters and resumable report batches. Old tags used ten bits.
+    out.push_u64_le(b.tags | (1 << 56))
+    out.push_u64_le(b.device.pending)
+    out.push_u64_le(b.remaining)
+    out.push_u64_le(b.part)
+    out.push_u64_le(b.offset)
+    out.push_byte(if b.complete { 1 } else { 0 })
+    for value in b.figures { out.push_u64_le(value) }
+    b.device.freeze(mut out)
+    out.push_u32_le(b.target.to_u32())
+    let used: u64 = 0
+    for w in b.inside { if w != 0 { used += 1 } }
+    out.push_u32_le(used.to_u32())
+    for i in 0..b.inside.len() { if b.inside[i] != 0 {
+        out.push_u32_le(i.to_u32())
+        out.push_u64_le(b.inside[i])
+    } }
+}
+
+pub fn Balloon.thaw(mut b: Balloon, mut r: std.bytes.Reader, ram: mitosis.virtio.Ram) -> Option<()> {
+    b.cap = r.u64_le()?
+    b.actual = r.u32_le()?
+    let features = r.u64_le()?
+    if features & ~46 != 0 { return .None }
+    b.offer(features)
+    b.command = r.u32_le()?
+    b.last = r.u32_le()?
+    let reply = r.u64_le()?
+    if reply <= 0xffff_ffff { b.reply = .Some(reply.to_u32()) }
+    b.ack = r.u8()? == 1
+    b.tags = r.u64_le()?
+    let version = b.tags >> 56
+    if version > 1 { return .None }
+    b.tags = b.tags & 65535
+    if version == 1 {
+        b.device.pending = r.u64_le()?
+        b.remaining = r.u64_le()?
+        b.part = r.u64_le()?
+        b.offset = r.u64_le()?
+        b.complete = r.u8()? == 1
+        if b.device.pending > 5 || b.remaining > 256 || b.part > 256 || b.offset > ram.size { return .None }
+    }
+    let count: u64 = if version == 1 { 16 } else { 10 }
+    for i in 0..count { b.figures[i] = r.u64_le()? }
+    b.read_pages(mut r, ram, false)?
+    .Some(())
+}
+
+pub fn Balloon.legacy(mut b: Balloon, mut r: std.bytes.Reader, ram: mitosis.virtio.Ram) -> Option<()> {
+    b.device = mitosis.virtio.Device.new(5, b.features, 0, 4, Vec.filled(12, 0))
+    b.read_pages(mut r, ram, true)?
+    b.device.queues.push(mitosis.virtio.Queue {})
+    .Some(())
+}
+
+priv fn Balloon.read_pages(mut b: Balloon, mut r: std.bytes.Reader, ram: mitosis.virtio.Ram, old: bool) -> Option<()> {
+    b.device.thaw(mut r, ram)?
+    b.device.configure(8, b.command, false)
+    // The guest was told of this before.
+    let target = r.u32_le()?.to_u64()
+    b.target = std.num.min(target, b.inside.len() * 64)
+    b.device.configure(0, b.target.to_u32(), false)
+    let next: u64 = 0
+    for _i in 0..r.u32_le()? {
+        let i = r.u32_le()?.to_u64()
+        let word = r.u64_le()?
+        if i < next || i >= b.inside.len() || word == 0 { return .None }
+        b.inside[i] = word
+        for k in 0..64u64 { if (word >> k) & 1 != 0 { b.size += 1 } }
+        next = i + 1
+    }
+    let actual = if old { b.size } else { b.actual.to_u64() }
+    b.claim(actual)
+    .Some(())
+}
+
+pub fn Balloon.offer(mut b: Balloon, features: u64) {
+    b.features = features
+    b.device = mitosis.virtio.Device.new(5, features, 0, 5, Vec.filled(12, 0))
+}
+
+pub fn Balloon.set_command(mut b: Balloon, cmd: u32) {
+    b.command = cmd
+    b.device.configure(8, cmd, true)
+}

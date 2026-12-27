@@ -1,0 +1,136 @@
+namespace mitosis.machine
+
+priv fn virtio_node(mut t: mitosis.fdt.Tree, name: str, at: u64, spi: u32) {
+    t.begin(name)
+    t.text("compatible", ["virtio,mmio"])
+    t.wide("reg", [at, 0x200])
+    t.cells("interrupts", [0, spi, 4])
+    t.flag("dma-coherent")
+    t.end()
+}
+
+priv fn describe(affinities: [u64], b: Boot, l: Layout, disks: u64, net: u64, vsock: bool, rng: bool, balloon: bool, gicd: u64, gicr: u64, seed: [u8]) -> Vec<u8> {
+    let t = mitosis.fdt.Tree.new()
+    t.begin("")
+    t.cells("#address-cells", [2])
+    t.cells("#size-cells", [2])
+    t.cells("interrupt-parent", [1])
+    t.text("compatible", ["linux,dummy-virt"])
+    t.text("model", ["Mitosis"])
+
+    t.begin("chosen")
+    t.text("bootargs", [b.cmdline.clone()])
+    t.text("stdout-path", ["/serial@9000000"])
+    if l.initrd_end > l.initrd {
+        t.wide("linux,initrd-start", [l.initrd])
+        t.wide("linux,initrd-end", [l.initrd_end])
+    }
+    t.bytes("rng-seed", seed[8..])
+    t.bytes("kaslr-seed", seed[..8])
+    t.end()
+
+    t.begin("memory@80000000")
+    t.text("device_type", ["memory"])
+    t.wide("reg", [RAM, b.ram])
+    t.end()
+
+    t.begin("cpus")
+    t.cells("#address-cells", [1])
+    t.cells("#size-cells", [0])
+    for i in 0..b.cpus {
+        let unit = std.bytes.Bytes.new()
+        unit.push_hex(affinities[i], 1, .Lower)
+        let address = unit.to_str() catch { _e => "0" }
+        t.begin("cpu@$address")
+        t.text("device_type", ["cpu"])
+        t.text("compatible", ["arm,armv8"])
+        t.text("enable-method", ["psci"])
+        t.cells("reg", [affinities[i].to_u32()])
+        t.end()
+    }
+    t.end()
+
+    t.begin("psci")
+    t.text("compatible", ["arm,psci-1.0", "arm,psci-0.2"])
+    t.text("method", ["hvc"])
+    t.end()
+
+    t.begin("timer")
+    t.text("compatible", ["arm,armv8-timer"])
+    t.cells("interrupts", [1, 13, 4, 1, 14, 4, 1, 11, 4, 1, 10, 4])
+    t.flag("always-on")
+    t.end()
+
+    t.begin("interrupt-controller@8000000")
+    t.text("compatible", ["arm,gic-v3"])
+    t.flag("interrupt-controller")
+    t.cells("#interrupt-cells", [3])
+    t.wide("reg", [mitosis.host.GICD, gicd, mitosis.host.GICR, gicr])
+    t.cells("phandle", [1])
+    t.end()
+
+    t.begin("serial@9000000")
+    t.text("compatible", ["ns16550a"])
+    t.wide("reg", [UART, 0x1000])
+    t.cells("clock-frequency", [1_843_200])
+    t.cells("interrupts", [0, UART_SPI, 4])
+    t.end()
+
+    t.begin("vmgenid@a000000")
+    t.text("compatible", ["microsoft,vmgenid"])
+    t.wide("reg", [IDENTITY, 0x1000])
+    t.cells("interrupts", [0, IDENTITY_SPI, 1])
+    t.end()
+
+    t.begin("clock")
+    t.text("compatible", ["fixed-clock"])
+    t.cells("#clock-cells", [0])
+    t.cells("clock-frequency", [24_000_000])
+    t.cells("phandle", [2])
+    t.end()
+
+    power_nodes(mut t)
+    t.begin("rtc@d000000")
+    t.text("compatible", ["arm,pl031", "arm,primecell"])
+    t.wide("reg", [CLOCK, 0x1000])
+    t.cells("clocks", [2])
+    t.text("clock-names", ["apb_pclk"])
+    t.end()
+
+    for i in 0..disks { virtio_node(mut t, "virtio@c00${i}000", DISK + i * 0x1000, disk_spi(i)) }
+    for i in 0..net { virtio_node(mut t, "virtio@c10${i}000", NET + i * 0x1000, net_spi(i)) }
+    if balloon { virtio_node(mut t, "virtio@c400000", BALLOON, BALLOON_SPI) }
+    if rng { virtio_node(mut t, "virtio@c300000", RNG, RNG_SPI) }
+    if vsock { virtio_node(mut t, "virtio@c200000", VSOCK, VSOCK_SPI) }
+
+    t.end()
+    t.finish()
+}
+
+priv fn boot_arm(b: Boot, mem: u64, cpu: mitosis.host.Vcpu, l: Layout, disks: u64, net: u64, vsock: bool, rng: bool, balloon: bool)
+    needs { mitosis.host.Cpu, mitosis.host.Host } fails { mitosis.host.Refused } {
+    let (gicd, gicr) = mitosis.host.Cpu.gic()?
+    if cpu.length != 0 { gicr = 0x20000 * b.cpus }
+    if gicr < 0x20000 * b.cpus || gicr > RAM - mitosis.host.GICR || gicd > UART - mitosis.host.GICD {
+        fail mitosis.host.Refused { call: "GIC region does not fit the CPU topology", code: -1 }
+    }
+    let seed: [u8; 40] = [0; 40]
+    mitosis.host.Os.random(mut seed)
+    let ids: [u64; 32] = [0; 32]
+    for i in 1..b.cpus { ids[i] = mitosis.host.Cpu.affinity(cpu, i)? }
+    let dtb = describe(ids, b, l, disks, net, vsock, rng, balloon, gicd, gicr, seed)
+    let _ = mitosis.host.Libc.copy_in(mem + b.kernel.offset, b.kernel.bytes, b.kernel.bytes.len())
+    let _ = mitosis.host.Libc.copy_in(mem + l.initrd - RAM, b.initrd, b.initrd.len())
+    let _ = mitosis.host.Libc.copy_in(mem + l.dtb - RAM, dtb, dtb.len())
+    mitosis.host.Cpu.start(cpu, RAM + b.kernel.offset, l.dtb)?
+}
+
+priv fn pl031(address: u64) -> u64 needs { mitosis.host.Libc } {
+    // The last eight words name the part. The guest's attempts to set the clock are ignored.
+    let id: [u64; 8] = [0x31, 0x10, 0x04, 0, 0x0d, 0xf0, 0x05, 0xb1]
+    match address - CLOCK {
+        0x000 => mitosis.host.Libc.time(0) & 0xffff_ffff
+        0x00c => 1
+        reg => if reg >= 0xfe0 { id[(reg - 0xfe0) / 4] } else { 0 }
+    }
+}

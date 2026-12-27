@@ -1,0 +1,723 @@
+/// The API that E2B's clients speak, on a port of its own: https://github.com/e2b-dev/E2B. One half is about sandboxes,
+/// and is answered here. The other is spoken inside a sandbox, and is passed on to the agent in it, unread.
+///
+/// A sandbox is a machine with a file e2b.json beside its meta.json. Machines without one are not shown.
+namespace mitosis.serve
+
+/// Where E2B's clients expect the inside of a sandbox.
+priv const ENVD: u64 = 49983
+/// What the clients take the agent for. They offer what this version had: newer ones could store metadata with files.
+priv const VERSION: str = "0.6.0"
+/// What every machine has.
+priv const CPUS: u64 = 1
+priv const MEMORY_MB: u64 = 512
+
+@derive(std.Json)
+priv struct Record { template: str, metadata: Map<str, str>, internet: bool }
+
+@derive(std.Json)
+priv struct Complaint { code: u64, message: str }
+
+@derive(std.Json)
+priv struct Sandbox {
+    @std.Json(rename: "templateID") template: str
+    @std.Json(rename: "sandboxID") id: str
+    @std.Json(rename: "clientID") client: str = "mitosis"
+    @std.Json(rename: "envdVersion") version: str = VERSION
+    @std.Json(rename: "envdAccessToken") token: str
+    domain: str
+}
+
+@derive(std.Json)
+priv struct Detail {
+    @std.Json(rename: "templateID") template: str
+    @std.Json(rename: "sandboxID") id: str
+    @std.Json(rename: "clientID") client: str = "mitosis"
+    @std.Json(rename: "envdVersion") version: str = VERSION
+    @std.Json(rename: "startedAt") started: str
+    @std.Json(rename: "endAt") ends: str
+    @std.Json(rename: "expiresAt") expires: Option<str> = .None
+    @std.Json(rename: "pausedRetentionSeconds") retention: Option<u64> = .None
+    @std.Json(rename: "cpuCount") cpus: u64 = CPUS
+    @std.Json(rename: "memoryMB") memory: u64 = MEMORY_MB
+    @std.Json(rename: "diskSizeMB") disk: u64
+    state: str
+    metadata: Map<str, str>
+    @std.Json(rename: "allowInternetAccess") internet: bool
+    domain: str
+}
+
+@derive(std.Json)
+priv struct NewSandbox {
+    @std.Json(rename: "templateID") template: str = "base"
+    timeout: u64 = 300
+    metadata: Option<Map<str, str>> = .None
+    @std.Json(rename: "envVars") env: Option<Map<str, str>> = .None
+    @std.Json(rename: "allow_internet_access") internet: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct Fork { sandbox: Sandbox }
+
+@derive(std.Json)
+priv struct SnapshotName { @std.Json(rename: "snapshotID") id: str, names: Vec<str> }
+
+/// The fields that the other requests share.
+@derive(std.Json)
+priv struct Ask { durable: bool = false, timeout: Option<u64> = .None, count: u64 = 1, name: str = "" }
+
+/// What the server is.
+priv struct Site { token: str, port: u16 }
+
+/// Each sandbox has its own key, which can be worked out again from the server's.
+priv fn key_of(s: Site, id: str) -> str {
+    let m = std.crypto.HmacSha256.new(std.bytes.of_str(s.token))
+    m.update(std.bytes.of_str("envd $id"))
+    let b = std.bytes.Bytes.new()
+    for x in m.finish() { b.push_hex(x.to_u64(), 2, .Lower) }
+    b.to_str() catch { _e => "" }
+}
+
+/// Whether a field asks for nothing.
+priv fn idle(v: std.json.Value) -> bool {
+    v.is_null() || v.as_bool() == .Some(false) || ((v.is_object() || v.is_array()) && v.len() == 0)
+}
+
+/// Reads the body, and refuses whatever is in it that would otherwise be ignored.
+priv fn wanted<T: std.Json>(client: i32, mut r: mitosis.http.Request, known: [str]) -> T needs { mitosis.host.Host } fails { mitosis.http.Wrong } {
+    let v = asked<std.json.Value>(client, mut r)?
+    match v {
+        .Object { keys, values } => for i in 0..keys.len() {
+            let k = keys[i].clone()
+            let same = (k == "cpuCount" && values[i].as_u64() == .Some(CPUS)) || (k == "memoryMB" && values[i].as_u64() == .Some(MEMORY_MB))
+                || (k == "memory" && values[i].as_bool() == .Some(true))
+            let taken = false
+            for name in known { if name == k { taken = true } }
+            // Only `memory` means something when it is false: forget what is in memory.
+            if !taken && !same && (k == "memory" || !idle(values[i])) { fail wrong(400, "Mitosis does not support $k here${if k == "cpuCount" || k == "memoryMB" { ": every sandbox has $CPUS CPU and $MEMORY_MB MB" } else { "" }}") }
+        }
+        _ => fail wrong(400, "the request is not a JSON object")
+    }
+    std.json.decode<T>(v.encode()) catch { _e => fail wrong(400, "a field of the request has the wrong type") }
+}
+
+priv fn date(seconds: u64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: seconds.to_i64() * 1_000_000_000 }) }
+
+/// How long a sandbox lives, in whole seconds from now. 0 would mean for ever here, and at once there.
+priv fn life(timeout: u64) -> u64 fails { mitosis.http.Wrong } {
+    if timeout > LONGEST { fail wrong(400, "timeout can be a year at most") }
+    std.num.max(timeout, 1)
+}
+
+priv fn record_of(id: str) -> Option<Record> needs { std.sys.Fs } {
+    if good_name(id) { read_json<Record>("machines/$id/e2b.json") } else { .None }
+}
+
+/// A sandbox and its record. One that has turned itself off is gone, as far as the clients are concerned.
+priv fn sandbox(id: str) -> (Seen, Record) needs { std.sys.Fs, mitosis.host.Host } fails { mitosis.http.Wrong } {
+    if record_of(id) is .Some(r) && look(id) is .Some(s) && s.state != "off" { return (s, r) }
+    fail wrong(404, "sandbox $id was not found")
+}
+
+priv fn shown(s: Site, id: str, template: str) -> Sandbox {
+    Sandbox { template: template.clone(), id: id.clone(), token: key_of(s, id), domain: "localhost:${s.port}" }
+}
+
+priv fn detail(site: Site, s: Seen, r: Record) -> Detail needs { std.sys.Fs, mitosis.host.Host } {
+    let bytes = (try std.sys.Fs.stat("machines/${s.id}/disk")).ok()
+    let disk: u64 = if bytes is .Some(b) { b.len >> 20 } else { 0 }
+    let ends = if s.expires == 0 { mitosis.host.Libc.time(0) } else { s.expires }
+    Detail { template: r.template.clone(), id: s.id.clone(), started: date(s.created), ends: date(ends), disk, state: s.state.clone(), metadata: r.metadata.clone(), internet: r.internet, domain: "localhost:${site.port}" }
+}
+
+/// Why a sandbox did not answer.
+priv fn lost(id: str) -> mitosis.http.Wrong needs { mitosis.host.Host } {
+    if keeper(id) == 0 { wrong(404, "sandbox $id was not found") } else { wrong(500, "sandbox $id does not respond") }
+}
+
+/// Gives a running sandbox `seconds` from now, or with 0 no end.
+priv fn lives(id: str, seconds: u64) needs { mitosis.host.Host } fails { mitosis.http.Wrong } {
+    let .Some(r) = order(id, "live $seconds") else { fail lost(id) }
+    if !r.ok { fail wrong(500, r.text) }
+}
+
+/// Turns new machines into sandboxes. If one cannot be, all are ended.
+priv fn dress(ids: Vec<str>, r: Record) needs { std.sys.Fs, mitosis.host.Host } fails { mitosis.http.Wrong } {
+    let trouble = ""
+    let calls: Vec<i32> = []
+    for id in ids {
+        let own = setup_of(id)
+        let env: Map<str, str> = Map.new()
+        for x in own.env { env.insert(name_of(x), x[std.num.min(name_of(x).len() + 1, x.len())..].clone()) }
+        env.insert("E2B_SANDBOX", "true")
+        env.insert("E2B_SANDBOX_ID", id.clone())
+        env.insert("E2B_TEMPLATE_ID", r.template.clone())
+        calls.push(ask(id, 'n', std.json.encode(mitosis.wire.Adopt { env, cwd: own.cwd.clone() })) ?? -1)
+    }
+    for i in 0..ids.len() {
+        let box = mitosis.wire.Inbox.new()
+        if calls[i] < 0 { trouble = "the sandbox does not answer" } else {
+            let _ = hear(calls[i], mut box) catch { mitosis.http.Wrong { text, .. } => {
+                trouble = "the sandbox cannot be prepared: $text"
+                continue
+            } }
+            let _ = mitosis.host.Libc.close(calls[i])
+        }
+        if trouble == "" { mitosis.outside.save("machines/${ids[i]}/e2b.json", std.bytes.of_str(std.json.encode(r))) catch { e => { trouble = e.text } } }
+    }
+    if trouble != "" {
+        for id in ids { let _ = end(id) }
+        fail wrong(500, trouble)
+    }
+}
+
+priv fn create(client: i32, site: Site, mut r: mitosis.http.Request) -> Sandbox
+    needs { std.tasks.Tasks, std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.http.Wrong } {
+    // `secure` asks for what is always so: a key for the inside of each sandbox.
+    let a = wanted<NewSandbox>(client, mut r, ["templateID", "timeout", "metadata", "envVars", "allow_internet_access", "secure"])?
+    let dir = "snapshots/${a.template}"
+    if !good_name(a.template) || !(std.sys.Fs.exists("$dir/state") ?? false) { fail wrong(404, "template '${a.template}' not found: Mitosis has its snapshots for templates, and \"base\"") }
+    let none: Map<str, str> = Map.new()
+    let internet = a.internet ?? true
+    let env: Vec<str> = []
+    for (k, v) in (a.env ?? none.clone()).entries() {
+        if k.contains("=") { fail wrong(400, "'$k' cannot be the name of a variable") }
+        env.push("$k=$v")
+    }
+    let made = make(Create { from: a.template.clone(), internet: .Some(internet), ttl_s: .Some(life(a.timeout)?), ports: .Some([]), env }, dir, client, 0, -1)?
+    let id = made.machines[0].id.clone()
+    dress([id.clone()], Record { template: a.template.clone(), metadata: a.metadata ?? none, internet })?
+    shown(site, id, a.template)
+}
+
+priv fn fork(client: i32, site: Site, id: str, r: Record, a: Ask) -> Vec<Fork>
+    needs { std.tasks.Tasks, std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.http.Wrong } {
+    if a.count == 0 || a.count > 100 { fail wrong(400, "count must be from 1 to 100") }
+    let ttl_s = life(a.timeout ?? 15)?
+    let .Some(parent) = read_json<mitosis.keeper.Meta>("machines/$id/meta.json") else { fail wrong(404, "parent missing") }
+    let dir = "making/${fresh()}"
+    let guard = mitosis.pool.draft() catch { e => fail failed(e) }
+    defer { let _ = mitosis.host.Libc.close(guard) }
+    let _ = capture(id, dir, "", Snap {})?
+    let made = try make(Create { from: id.clone(), count: a.count, internet: .Some(r.internet), ttl_s: .Some(ttl_s), ports: .Some([]) }, dir, client, parent.expires, guard)
+    discard_snapshot(dir)
+    let ids: Vec<str> = []
+    for m in made?.machines { ids.push(m.id.clone()) }
+    dress(ids, r)?
+    [Fork { sandbox: shown(site, i, r.template) } for i in ids]
+}
+
+/// Whether the sandbox has all the metadata in a query. The clients encode it twice more than the rest.
+priv fn has(r: Record, query: str) -> bool {
+    for pair in query.split("&") {
+        let at = pair.find("=") catch { _e => return false }
+        let k = mitosis.http.decode(mitosis.http.decode(pair[..at]) ?? "") ?? ""
+        let v = mitosis.http.decode(mitosis.http.decode(pair[at + 1..]) ?? "") ?? ""
+        if r.metadata.lookup(k) != .Some(v) { return false }
+    }
+    true
+}
+
+/// One page of `all`, whose items are named by `names`, after the one in `nextToken`. Returns it and the next token.
+priv fn page(names: Vec<str>, q: Map<str, str>) -> (u64, u64, str) fails { mitosis.http.Wrong } {
+    let limit = std.num.parse_u64(q.lookup("limit") ?? "100") ?? 0
+    if limit == 0 || limit > 100 { fail wrong(400, "limit must be from 1 to 100") }
+    let from: u64 = 0
+    if q.lookup("nextToken") is .Some(t) {
+        for i in 0..names.len() { if names[i] == t { from = i + 1 } }
+    }
+    let to = std.num.min(from + limit, names.len())
+    (from, to, if to < names.len() && to > 0 { "X-Next-Token: ${names[to - 1]}\r\n" } else { "" })
+}
+
+/// Fails for whatever a query holds that would otherwise be ignored.
+priv fn only(q: Map<str, str>, known: [str]) fails { mitosis.http.Wrong } {
+    for k in q.keys() {
+        let taken = false
+        for name in known { if name == k { taken = true } }
+        if !taken { fail wrong(400, "Mitosis does not support ?$k= here") }
+    }
+}
+
+priv fn list(client: i32, site: Site, q: Map<str, str>) needs { std.sys.Fs, mitosis.host.Host } fails { mitosis.http.Wrong } {
+    only(q, ["metadata", "state", "limit", "nextToken", "order"])?
+    let states = (q.lookup("state") ?? "running,paused").split(",")
+    for s in states { if s != "running" && s != "paused" { fail wrong(400, "there is no state $s") } }
+    let all: Vec<Detail> = []
+    let times: Vec<(u64, str)> = []
+    for id in names("machines") {
+        let .Some(r) = record_of(id) else { continue }
+        let .Some(s) = look(id) else { continue }
+        if !states.contains(s.state) || (q.lookup("metadata") is .Some(m) && m != "" && !has(r, m)) { continue }
+        times.push((s.created, id.clone()))
+        all.push(detail(site, s, r))
+    }
+    // The newest first, unless told otherwise.
+    times.sort()
+    if q.lookup("order") != .Some("asc") { times.reverse() }
+    let ids = [t.1.clone() for t in times]
+    let (from, to, next) = page(ids, q)?
+    let out: Vec<Detail> = []
+    for i in from..to { for d in all { if d.id == ids[i] { out.push(d.clone()) } } }
+    mitosis.http.answer_with(client, 200, std.json.encode(out), next)
+}
+
+priv fn list_snapshots(client: i32, q: Map<str, str>) needs { std.sys.Fs, mitosis.host.Host } fails { mitosis.http.Wrong } {
+    only(q, ["sandboxID", "limit", "nextToken"])?
+    let ids: Vec<str> = []
+    for id in names("snapshots") {
+        let .Some(s) = read_json<Snapshot>("snapshots/$id/meta.json") else { continue }
+        if id != "base" && (q.lookup("sandboxID") ?? s.machine.clone()) == s.machine { ids.push(id.clone()) }
+    }
+    let (from, to, next) = page(ids, q)?
+    let out: Vec<SnapshotName> = []
+    for i in from..to { out.push(SnapshotName { id: ids[i].clone(), names: [ids[i].clone()] }) }
+    mitosis.http.answer_with(client, 200, std.json.encode(out), next)
+}
+
+/// Carries out one request about sandboxes.
+priv fn control(client: i32, site: Site, mut r: mitosis.http.Request)
+    needs { std.tasks.Tasks, std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.http.Wrong } {
+    let p = r.path.clone()
+    // The clients mix two versions of most paths, which differ in nothing that matters here.
+    if p[0] == "v2" && p.len() > 1 { let _ = try p.remove(0) }
+    let n = p.len()
+    let m = r.method.clone()
+    let q = r.form()
+    if n == 1 && p[0] == "sandboxes" && m == "POST" {
+        mitosis.http.answer(client, 201, std.json.encode(create(client, site, mut r)?))
+        return
+    }
+    if n == 1 && p[0] == "sandboxes" && m == "GET" { return list(client, site, q)? }
+    if n == 1 && p[0] == "snapshots" && m == "GET" { return list_snapshots(client, q)? }
+    if n == 2 && p[0] == "templates" && m == "DELETE" {
+        if good_name(p[1]) && reserved(p[1]) { fail wrong(400, "the template base cannot be deleted") }
+        if !good_name(p[1]) || !(std.sys.Fs.exists("snapshots/${p[1]}/state") ?? false) { fail wrong(404, "template '${p[1]}' not found") }
+        delete_snapshot(p[1])?
+        mitosis.http.answer(client, 204, "")
+        return
+    }
+    if n < 2 || n > 3 || p[0] != "sandboxes" { fail wrong(501, "Mitosis does not support $m /${p[0]}") }
+    let (seen, record) = sandbox(p[1])?
+    let id = seen.id.clone()
+    if n == 2 && m == "GET" {
+        mitosis.http.answer(client, 200, std.json.encode(detail(site, seen, record)))
+        return
+    }
+    if n == 2 && m == "DELETE" {
+        if !end(id) { fail wrong(500, "cannot confirm that the sandbox ended and remove its folder") }
+        mitosis.http.answer(client, 204, "")
+        return
+    }
+    if n != 3 || m != "POST" { fail wrong(501, "Mitosis does not support $m for ${if n == 3 { p[2].clone() } else { "sandboxes" }}") }
+    match p[2].clone() {
+        "timeout" => {
+            let a = wanted<Ask>(client, mut r, ["timeout"])?
+            let .Some(t) = a.timeout else { fail wrong(400, "say how long with timeout") }
+            if seen.state == "paused" { fail wrong(409, "sandbox $id is paused") }
+            lives(id, life(t)?)?
+            mitosis.http.answer(client, 204, "")
+        }
+        "pause" => {
+            let _ = wanted<Ask>(client, mut r, [])?
+            if seen.state == "paused" { fail wrong(409, "sandbox $id is already paused") }
+            if order(id, "pause") is .None { fail lost(id) }
+            lives(id, 0)?
+            mitosis.http.answer(client, 204, "")
+        }
+        "connect" => {
+            let a = wanted<Ask>(client, mut r, ["timeout"])?
+            let t = life(a.timeout ?? 300)?
+            let paused = seen.state == "paused"
+            // While it runs its time only ever grows.
+            if paused || (seen.expires != 0 && mitosis.host.Libc.time(0) + t > seen.expires) { lives(id, t)? }
+            if paused {
+                if order(id, "resume") is .None { fail lost(id) }
+                let fd = greet(id) ?? -1
+                if fd < 0 || !greeted(fd, 10_000) { fail wrong(500, "the sandbox runs again, but its clock could not be set") }
+            }
+            mitosis.http.answer(client, if paused { 201 } else { 200 }, std.json.encode(shown(site, id, record.template)))
+        }
+        "fork" => {
+            let a = wanted<Ask>(client, mut r, ["timeout", "count"])?
+            mitosis.http.answer(client, 201, std.json.encode(fork(client, site, id, record, a)?))
+        }
+        "snapshots" => {
+            let a = wanted<Ask>(client, mut r, ["name", "durable"])?
+            let s = snapshot(id, Snap { name: a.name.clone(), durable: a.durable })?
+            mitosis.http.answer(client, 201, std.json.encode(SnapshotName { id: s.id.clone(), names: [s.id.clone()] }))
+        }
+        _ => fail wrong(501, "Mitosis does not support ${p[2]} of a sandbox")
+    }
+}
+
+/// Bytes on their way to one side, before more is read from the other.
+priv const ROOM: u64 = 65536
+/// How long the answer may pause once the client has closed its side, which may mean that it has only finished asking.
+priv const LINGER: u64 = 60_000_000
+
+/// What a request asks of a port of a sandbox, and what may follow it.
+priv struct Errand {
+    /// The client named the port in the address, as browsers do. E2B's package names it in headers of its own.
+    by_name: bool
+    /// The program there may turn the connection into something else, such as a WebSocket.
+    offers: Vec<str>
+    cancel_on_close: bool
+    stall: u64
+    /// Headers with these values are for this server alone.
+    secret: str
+    keys: Vec<str>
+}
+
+/// The head of a request as the sandbox gets it: one request, and none of the keys to this server. An application in a
+/// sandbox may ask for keys of its own under the same names, so by name only the values that are ours are kept back.
+priv fn passed_on(r: mitosis.http.Request, e: Errand) -> std.bytes.Bytes {
+    let gone: Vec<str> = ["connection", "keep-alive", "proxy-connection", "te", "trailer", "expect"]
+    gone.push("upgrade")
+    gone.push("content-length")
+    gone.push("transfer-encoding")
+    if !e.by_name { for name in ["x-api-key", "x-access-token"] { gone.push(name.clone()) } }
+    // Host still identifies the destination.
+    for name in std.text.ascii_lower_str(r.headers.lookup("connection") ?? "").split(",") {
+        if name.trim() != "host" { gone.push(name.trim().clone()) }
+    }
+    let out = std.bytes.Bytes.new()
+    let lines = std.text.from_utf8_lossy(r.raw).split("\r\n")
+    out.push_str("${lines[0]}\r\n")
+    for line in lines[1..] {
+        let at = line.find(":") catch { _e => continue }
+        let name = std.text.ascii_lower_str(line[..at].clone())
+        if gone.contains(name) || line.contains(e.secret) { continue }
+        let private = false
+        for key in e.keys { if line.contains(key) { private = true } }
+        if private { continue }
+        out.push_str("$line\r\n")
+    }
+    if r.body.chunked() { out.push_str("Transfer-Encoding: chunked\r\n") } else if r.headers.lookup("content-length").is_some() {
+        out.push_str("Content-Length: ${r.length}\r\n")
+    }
+    if e.offers.len() > 0 && r.headers.lookup("upgrade") is .Some(value) { out.push_str("Upgrade: $value\r\n") }
+    out.push_str(if e.offers.len() > 0 { "Connection: Upgrade\r\n\r\n" } else { "Connection: close\r\n\r\n" })
+    out
+}
+
+@derive(Copy, std.Eq)
+enum Stage {
+    /// The answer has yet to begin.
+    Asking
+    Answering
+    /// Both agreed to speak something else.
+    Joined
+    /// What is left has to reach the client.
+    Leaving
+}
+
+/// Writes what it can without waiting. False if the other side is gone.
+priv fn push_on(fd: i32, mut b: std.bytes.Bytes) -> bool needs { mitosis.host.Host } {
+    while b.len() > 0 {
+        let n = mitosis.host.Libc.write(fd, b.view_of())
+        if n <= 0 { return n < 0 && mitosis.host.Os.errno() == mitosis.host.Os.numbers().blocked }
+        b.consume(n.to_u64())
+    }
+    true
+}
+
+/// Carries one request to a program in a sandbox and its answer back, both at once, because either may begin before the
+/// other has ended. Where they end is decided here: the guest hears nothing of what the client sends after the request, and
+/// the client nothing of what the guest sends after the answer. A client must keep reading while bytes are waiting.
+priv fn relay(client: i32, fd: i32, mut r: mitosis.http.Request, e: Errand) needs { mitosis.host.Host } fails { mitosis.http.Wrong } {
+    for s in [client, fd] { let _ = mitosis.host.Libc.fcntl(s, 4, mitosis.host.Os.numbers().nonblock) }
+    let up = passed_on(r, e)
+    let down = std.bytes.Bytes.new()
+    let heard = std.bytes.Bytes.new()
+    let answer = mitosis.http.Body.none()
+    let stage: Stage = .Asking
+    // The whole request is on its way. What the client says after it waits here until the stage is `Joined`.
+    let asked = false
+    let later = std.bytes.Bytes.new()
+    let deadline: u64 = 0
+    let progress = mitosis.host.Os.micros()
+    let client_done = false
+    let guest_done = false
+    // The guest takes nothing more, though it may still answer.
+    let deaf = false
+    let told: [bool; 2] = [false, false]
+    let buf: [u8; 65536] = [0; 65536]
+    while true {
+        while !asked && !deaf && up.len() < ROOM {
+            match r.body.take() {
+                .Piece { bytes } => if r.body.chunked() { mitosis.http.push_chunk(mut up, bytes) } else { up.push_bytes(bytes) }
+                .End => {
+                    if r.body.chunked() { mitosis.http.push_chunk(mut up, []) }
+                    asked = true
+                    if e.offers.len() > 0 { later.push_bytes(r.body.rest()) }
+                }
+                .Wait => {
+                    if client_done { return }
+                    if r.expects && stage == .Asking { down.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
+                    r.expects = false
+                    break
+                }
+                .Bad => {
+                    if stage != .Asking { return }
+                    fail wrong(400, "the request's body is malformed")
+                }
+            }
+        }
+        if stage == .Asking && heard.len() > 0 {
+            if mitosis.http.parse_answer(heard.view_of(), r.method)? is .Some(a) {
+                if a.status == 101 {
+                    if !e.offers.contains(std.text.ascii_lower_str(a.upgrade.clone())) || !asked { fail wrong(502, "the sandbox changed the protocol, which nobody asked for") }
+                    down.push_bytes(a.head)
+                    down.push_str("Upgrade: ${a.upgrade}\r\nConnection: Upgrade\r\n\r\n")
+                    down.push_bytes(a.body.rest())
+                    up.push_bytes(later.view_of())
+                    later.clear()
+                    stage = .Joined
+                } else if a.status < 200 {
+                    // Interim answers would only blur which one is the answer. The client was told to go on by us.
+                    let rest = a.body.rest()
+                    heard.clear()
+                    heard.push_bytes(rest)
+                    continue
+                } else {
+                    down.push_bytes(a.head)
+                    down.push_str("Connection: close\r\n\r\n")
+                    answer = a.body
+                    stage = .Answering
+                }
+                heard.clear()
+            }
+        }
+        while stage == .Answering && down.len() < ROOM {
+            match answer.take() {
+                .Piece { bytes } => if answer.chunked() { mitosis.http.push_chunk(mut down, bytes) } else { down.push_bytes(bytes) }
+                .End => {
+                    if answer.chunked() { mitosis.http.push_chunk(mut down, []) }
+                    stage = .Leaving
+                }
+                // Cut short, which the client can tell by what is missing.
+                .Bad => { stage = .Leaving }
+                .Wait => {
+                    if guest_done { stage = .Leaving }
+                    break
+                }
+            }
+        }
+        if stage == .Asking && guest_done { fail wrong(502, "the program on this port of the sandbox left without an answer") }
+        let pending = down.len()
+        if !push_on(client, mut down) { return }
+        if down.len() == 0 { deadline = 0 } else if deadline == 0 || down.len() < pending {
+            deadline = mitosis.host.Os.micros() + e.stall
+        }
+        let queued = up.len()
+        if !deaf && !push_on(fd, mut up) { deaf = true }
+        if queued > up.len() || pending > down.len() { progress = mitosis.host.Os.micros() }
+        if deaf { up.clear() }
+        if stage == .Leaving && down.len() == 0 {
+            if !client_done { mitosis.http.part(client, if asked { 0 } else { 2000 }) }
+            return
+        }
+        if stage == .Joined {
+            if client_done && up.len() == 0 && !told[0] {
+                let _ = mitosis.host.Libc.shutdown(fd, 1)
+                told[0] = true
+            }
+            if guest_done && down.len() == 0 && !told[1] {
+                let _ = mitosis.host.Libc.shutdown(client, 1)
+                told[1] = true
+            }
+            if (told[0] || deaf) && told[1] { return }
+        }
+        // Once the request is out, the client is only watched for its end, and whatever it says is dropped, or kept for later.
+        let more = if stage == .Joined || !asked { !deaf && up.len() < ROOM } else { later.len() < ROOM }
+        let hear_client = !client_done && stage != .Leaving && more
+        let hear_guest = !guest_done && stage != .Leaving && down.len() < ROOM
+        let fds: [u64; 2] = [wants(client, hear_client, down.len() > 0), wants(fd, hear_guest, up.len() > 0)]
+        let quiet = (client_done || guest_done) && down.len() == 0
+        let wait: i32 = if quiet { (LINGER / 1000).to_i32() } else { -1 }
+        if deadline != 0 {
+            let now = mitosis.host.Os.micros()
+            if now >= deadline { return }
+            wait = ((deadline - now + 999) / 1000).to_i32()
+        }
+        if stage != .Joined && (!asked || up.len() > 0) {
+            let now = mitosis.host.Os.micros()
+            if now >= progress + e.stall { return }
+            let left = ((progress + e.stall - now + 999) / 1000).to_i32()
+            if wait < 0 || left < wait { wait = left }
+        }
+        let n = mitosis.host.Libc.poll(mut fds, 2, wait)
+        if n <= 0 { return }
+        if hear_client && fds[0] >> 48 != 0 {
+            let n = mitosis.host.Libc.read(client, mut buf)
+            if n > 0 {
+                progress = mitosis.host.Os.micros()
+                let bytes = buf[..n.to_u64()]
+                if stage == .Joined { up.push_bytes(bytes) } else if !asked { r.body.add(bytes) } else if e.offers.len() > 0 { later.push_bytes(bytes) }
+            } else if n == 0 || mitosis.host.Os.errno() != mitosis.host.Os.numbers().blocked {
+                if n < 0 || e.cancel_on_close { return }
+                client_done = true
+            }
+        }
+        if hear_guest && fds[1] >> 48 != 0 {
+            let n = mitosis.host.Libc.read(fd, mut buf)
+            if n > 0 {
+                progress = mitosis.host.Os.micros()
+                let bytes = buf[..n.to_u64()]
+                if stage == .Joined { down.push_bytes(bytes) } else if stage == .Answering { answer.add(bytes) } else { heard.push_bytes(bytes) }
+            } else if n == 0 || mitosis.host.Os.errno() != mitosis.host.Os.numbers().blocked { guest_done = true }
+        }
+    }
+}
+
+/// struct pollfd. poll ignores a negative descriptor.
+priv fn wants(fd: i32, read: bool, write: bool) -> u64 {
+    if !read && !write { return 0xffff_ffff }
+    fd.to_u64() | ((if read { 1 } else { 0 }) | (if write { 4 } else { 0 })) << 32
+}
+
+priv fn pass_on(client: i32, site: Site, id: str, port: u64, by_name: bool, mut r: mitosis.http.Request)
+    needs { std.sys.Fs, mitosis.host.Host } fails { mitosis.http.Wrong } {
+    // The clients look for these words.
+    let lost = "The sandbox was not found"
+    if record_of(id) is .None { fail wrong(502, lost) }
+    let .Some(state) = order(id, "state") else { fail wrong(502, "$lost: it does not respond") }
+    if state.text != "running" { fail wrong(502, "$lost: it is ${state.text}") }
+    let open = r.method == "GET" && r.path.len() == 1 && r.path[0] == "health"
+    if port == ENVD && !open && !std.crypto.ct_eq(std.bytes.of_str(r.headers.lookup("x-access-token") ?? ""), std.bytes.of_str(key_of(site, id))) {
+        fail wrong(401, "send the sandbox's key: X-Access-Token")
+    }
+    if port == 0 || port > 65535 || port == mitosis.wire.PORT.to_u64() { fail wrong(400, "port $port of a sandbox cannot be reached") }
+    let call = if port == ENVD { ask(id, 'p', "") } else { ask(id, 't', std.json.encode(mitosis.wire.Door { port: port.to_u16() })) }
+    let .Some(fd) = call else { fail wrong(502, lost) }
+    let box = mitosis.wire.Inbox.new()
+    let _ = hear(fd, mut box) catch { _e => fail wrong(502, "The sandbox is running but port is not open: $port") }
+    let offers: Vec<str> = []
+    let options = std.text.ascii_lower_str(r.headers.lookup("connection") ?? "")
+    let protocols = r.headers.lookup("upgrade") ?? ""
+    let keys: Vec<str> = []
+    for m in names("machines") { keys.push(key_of(site, m)) }
+    let allowed = by_name && port != ENVD && !protocols.contains(site.token)
+    for key in keys { if protocols.contains(key) { allowed = false } }
+    if allowed {
+        for option in options.split(",") {
+            if option.trim() != "upgrade" { continue }
+            for item in protocols.split(",") {
+                let value = item.trim().clone()
+                if mitosis.http.protocol(value) { offers.push(std.text.ascii_lower_str(value)) }
+            }
+            break
+        }
+    }
+    let stall = read_json<u64>("proxy-write-ms") ?? 300_000
+    if stall == 0 || stall > 300_000 { stall = 300_000 }
+    // The interpreter SDK cancels a run by closing its HTTP/1.1 connection.
+    let cancel_on_close = port == 49999 && r.method == "POST" && r.path.len() == 1 && r.path[0] == "execute"
+    let e = Errand { by_name, offers, cancel_on_close, stall: stall * 1000, secret: site.token.clone(), keys }
+    relay(client, fd, mut r, e)?
+}
+
+/// Whom a request is for, by its Host.
+@derive(std.Eq)
+enum Aim {
+    /// This server.
+    Here
+    There { port: u64, id: str }
+}
+
+/// "127.0.0.1", "localhost", or "8080-ID.localhost" for a port of a sandbox, with any port or none: it may have been
+/// forwarded. `.None` for all other names, so that no page on the internet can pass this computer off as its own server.
+priv fn aimed(host: str) -> Option<Aim> {
+    let h = std.text.ascii_lower_str(host.clone())
+    let at = h.find(":") catch { _e => h.len() }
+    if at < h.len() {
+        let port = mitosis.http.number(h[at + 1..])?
+        if port == 0 || port > 65535 { return .None }
+        h = h[..at].clone()
+    }
+    if h.ends_with(".") { h = h[..h.len() - 1].clone() }
+    if h == "localhost" || h == "127.0.0.1" { return .Some(.Here) }
+    if !h.ends_with(".localhost") { return .None }
+    let name = h[..h.len() - 10].clone()
+    let dash = name.find("-") catch { _e => return .None }
+    let id = name[dash + 1..].clone()
+    if !good_name(id) || id.contains(".") { return .None }
+    .Some(.There { port: mitosis.http.number(name[..dash])?, id })
+}
+
+/// Which port of which sandbox a request is for, or `.None` if it is for this server.
+priv fn target(r: mitosis.http.Request) -> Option<(u64, str)> fails { mitosis.http.Wrong } {
+    let host = r.headers.lookup("host") ?? ""
+    let .Some(aim) = aimed(host) else { fail wrong(400, "Host must be localhost, 127.0.0.1 or PORT-ID.localhost, not '$host'") }
+    let named: Option<(u64, str)> = match aim {
+        .Here => .None
+        .There { port, id } => .Some((port, id))
+    }
+    let port: Option<u64> = .None
+    if r.headers.lookup("e2b-sandbox-port") is .Some(p) {
+        port = mitosis.http.number(p)
+        if port.is_none() { fail wrong(400, "bad E2b-Sandbox-Port") }
+    }
+    if r.headers.lookup("e2b-sandbox-id") is .Some(id) {
+        if !good_name(id) { fail wrong(400, "bad E2b-Sandbox-Id") }
+        if named is .Some(n) && (n.1 != id || (port ?? ENVD) != n.0) { fail wrong(400, "Host and E2b-Sandbox-Id name different places") }
+        return .Some((port ?? ENVD, id))
+    }
+    if port.is_some() { fail wrong(400, "E2b-Sandbox-Port without E2b-Sandbox-Id") }
+    named
+}
+
+/// The whole life of the process that handles one connection of E2B's clients.
+priv fn attend_e2b(client: i32, site: Site)
+    needs { std.tasks.Tasks, std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } {
+    mitosis.sock.patient(client, 60)
+    try {
+        let .Some(r) = mitosis.http.read(client)? else { return }
+        if target(r)? is .Some(to) {
+            pass_on(client, site, to.1, to.0, !r.headers.contains("e2b-sandbox-id"), mut r)?
+        } else {
+            if r.path[0] == "files" { fail wrong(400, "this address does not say which sandbox it means: Mitosis does not support upload and download URLs") }
+            if !std.crypto.ct_eq(std.bytes.of_str(r.headers.lookup("x-api-key") ?? ""), std.bytes.of_str(site.token)) { fail wrong(401, "wrong API key: E2B_API_KEY must be what the server's file token holds") }
+            control(client, site, mut r)?
+            mitosis.http.part(client, 0)
+        }
+    } catch { mitosis.http.Wrong { status, text } => {
+        mitosis.http.answer(client, status, std.json.encode(Complaint { code: status, message: text }))
+        mitosis.http.part(client, 1000)
+    } }
+}
+
+test "addresses name a port and a sandbox" {
+    for good in ["8080-ab12.localhost:3000", "8080-AB12.LOCALHOST", "08080-ab12.localhost.:80"] { assert aimed(good) == .Some(.There { port: 8080, id: "ab12" }) }
+    for here in ["127.0.0.1:3000", "localhost", "LOCALHOST.:1"] { assert aimed(here) == .Some(.Here) }
+    for other in ["", "my-host.example", "x.8080-ab.localhost", "8080-ab", "8080-ab.localhost.example", "+80-ab.localhost", "80-.localhost", "-ab.localhost", "localhost:", "localhost:0", "localhost:x", "localhost:1:2", "a@localhost"] { assert aimed(other) is .None }
+}
+
+test "metadata is matched as the clients encode it" {
+    let m: Map<str, str> = Map.new()
+    m.insert("a b", "c&d")
+    m.insert("x", "1")
+    let r = Record { template: "", metadata: m, internet: true }
+    assert has(r, "a%2520b=c%2526d&x=1") && !has(r, "x=2") && !has(r, "y=1")
+}
+
+test "pages follow each other" {
+    let q: Map<str, str> = Map.new()
+    q.insert("limit", "2")
+    let (a, b, next) = page(["p", "q", "r"], q)?
+    assert a == 0 && b == 2 && next == "X-Next-Token: q\r\n"
+    q.insert("nextToken", "q")
+    let (c, d, last) = page(["p", "q", "r"], q)?
+    let (again, _, _) = page(["p", "r"], q)?
+    assert again == 0
+    assert c == 2 && d == 3 && last == ""
+}
+
+test "the guest gets one request and no keys to this server" {
+    let r = mitosis.http.parse(b"GET / HTTP/1.1\r\nHost: h\r\nX-API-Key: a\r\nx-api-key: b\r\nX-ACCESS-token: inner\r\nX: has secret\r\nY: 1\r\nUpgrade: x\r\nConnection: keep-alive, Y, Host, Upgrade", [])?
+    let e = Errand { cancel_on_close: false, by_name: false, offers: [], stall: 300_000_000, secret: "secret", keys: ["inner"] }
+    assert passed_on(r, e).view_of().eq(b"GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n")
+    let e = Errand { cancel_on_close: false, by_name: true, offers: ["x"], stall: 300_000_000, secret: "secret", keys: ["inner"] }
+    assert passed_on(r, e).view_of().eq(b"GET / HTTP/1.1\r\nHost: h\r\nX-API-Key: a\r\nx-api-key: b\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n")
+}

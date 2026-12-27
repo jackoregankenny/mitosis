@@ -1,0 +1,90 @@
+/// MCP over stdio. One request per line, one call at a time.
+namespace mitosis.mcp
+
+priv const TOOLS: str = """
+{"name":"make","description":"Start a saved machine. env holds KEY=value strings. ttl_s can shorten its life.","inputSchema":{"type":"object","properties":{"from":{"type":"string"},"env":{"type":"array","items":{"type":"string"}},"internet":{"type":"boolean"},"ttl_s":{"type":"integer","minimum":1}},"required":[],"additionalProperties":false}},
+{"name":"run","description":"Run a shell command.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"command":{"type":"string"}},"required":["id","command"],"additionalProperties":false}},
+{"name":"read","description":"Read a text file.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string"}},"required":["id","path"],"additionalProperties":false}},
+{"name":"write","description":"Replace a text file.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string"},"text":{"type":"string"}},"required":["id","path","text"],"additionalProperties":false}},
+{"name":"fork","description":"Make count copies of a live machine.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"count":{"type":"integer","minimum":1},"ttl_s":{"type":"integer","minimum":1}},"required":["id","count"],"additionalProperties":false}},
+{"name":"save","description":"Save a machine under a new name.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"}},"required":["id","name"],"additionalProperties":false}},
+{"name":"list","description":"List machines.","inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false}},
+{"name":"delete","description":"Stop and remove a machine.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}},
+{"name":"session","description":"Keep one shell per machine. Send literal text including newline. Read drains new output.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"action":{"type":"string","enum":["start","send","read","stop"]},"text":{"type":"string"}},"required":["id","action"],"additionalProperties":false}}
+"""
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null }
+}
+
+priv fn bad(id: str, code: i32, why: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(why)}}}"
+}
+
+priv fn reply(dir: str, line: [u8], mut input: Input, mut sessions: Vec<Shell>) -> str needs { std.sys.Fs, mitosis.host.Host } {
+    let v = std.json.Value.parse_bytes(line) catch { _e => return bad("null", -32700, "Parse error") }
+    let method = field(v, "method").as_str() ?? ""
+    if (field(v, "jsonrpc").as_str() ?? "") != "2.0" || method == "" { return bad("null", -32600, "Invalid Request") }
+    let .Some(key) = v.get_view("id") else { return "" }
+    let k = key.to_owned()
+    if k.as_str() is .None && k.as_i64() is .None { return bad("null", -32600, "Invalid id") }
+    let id = std.json.encode(k)
+    let p = field(v, "params")
+    let version = field(field(p, "_meta"), "io.modelcontextprotocol/protocolVersion").as_str() ?? ""
+    let base = "{\"jsonrpc\":\"2.0\",\"id\":$id,"
+    if version != "" && version != "2026-07-28" && version != "2025-11-25" {
+        return "${base}\"error\":{\"code\":-32022,\"message\":\"Unsupported protocol version\",\"data\":{\"supported\":[\"2026-07-28\",\"2025-11-25\"],\"requested\":${std.json.encode(version)}}}}"
+    }
+    let info = "{\"name\":\"mitosis\",\"version\":\"1.0.0\"}"
+    let done = "\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":$info}"
+    let result = ""
+    match method {
+        "initialize" => {
+            let asked = field(p, "protocolVersion").as_str() ?? ""
+            let use = if asked == "2025-06-18" || asked == "2025-03-26" || asked == "2024-11-05" { asked.clone() } else { "2025-11-25" }
+            result = "\"protocolVersion\":\"$use\",\"serverInfo\":$info,\"capabilities\":{\"tools\":{}}"
+        }
+        "server/discover" => { result = "$done,\"supportedVersions\":[\"2026-07-28\",\"2025-11-25\"],\"capabilities\":{\"tools\":{}}" }
+        "ping" => ()
+        "tools/list" => { result = "$done,\"tools\":[${TOOLS.replace("\n", "")}]" }
+        "tools/call" => {
+            let name = field(p, "name").as_str() ?? ""
+            if !TOOLS.contains("\"name\":\"${name}\"") || name.contains("\"") { return bad(id, -32602, "Unknown tool") }
+            let args = field(p, "arguments")
+            let json = if args.is_null() { "{}" } else { std.json.encode(args) }
+            let failed = false
+            input.id = id.clone()
+            let text = call(dir, name, json, mut input, mut sessions) catch { e => { failed = true; e.text } }
+            let data = std.json.encode(if text.len() > 32780 { "${std.text.from_utf8_lossy(std.bytes.of_str(text)[..32768])}\n[truncated]" } else { text })
+            result = "$done,\"isError\":$failed,\"content\":[{\"type\":\"text\",\"text\":$data}]"
+        }
+        _ => return bad(id, -32601, "Method not found")
+    }
+    "${base}\"result\":{${result}}}"
+}
+
+pub fn serve(dir: str) -> u8 needs { std.sys.Fs, mitosis.host.Host } {
+    let sessions: Vec<Shell> = []
+    let input = Input { partial: std.bytes.Bytes.new() }
+    while true {
+        if input.lines.len() == 0 {
+            if !fill(mut input) { break }
+            continue
+        }
+        let line = input.lines.remove(0) catch { _e => break }
+        let s = if line.len() > 262144 { bad("null", -32600, "Line exceeds 256 KiB") } else { reply(dir, line, mut input, mut sessions) }
+        if s != "" && !mitosis.http.send(1, std.bytes.of_str("$s\n")) { return 1 }
+    }
+    for s in sessions { let _ = mitosis.host.Libc.close(s.fd) }
+    0
+}
+
+pub fn once(dir: str, tool: str, json: str) -> u8 needs { std.sys.Fs, mitosis.host.Host } fails { mitosis.console.Failure } {
+    let sessions: Vec<Shell> = []
+    if tool == "session" { fail error("use mitosis shell DIR ID or keep an MCP connection open") }
+    let input = Input { partial: std.bytes.Bytes.new() }
+    let s = call(dir, tool, json, mut input, mut sessions)?
+    if mitosis.host.Libc.isatty(1) == 1 { s = std.json.encode(s) }
+    let _ = mitosis.http.send(1, std.bytes.of_str("$s\n"))
+    0
+}

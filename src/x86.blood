@@ -1,0 +1,343 @@
+namespace mitosis.linux
+
+pub layer X86Cpu: mitosis.host.Cpu needs { Kernel, mitosis.host.Libc } {
+    // Slots 0 and 2 hold packed RAM. KVM resets this bitmap on read. Device DMA and
+    // writes preceding a failed publish are covered by the shadow fallback.
+    fn dirty(c: mitosis.host.Vcpu, size: u64) -> Vec<u64> fails { mitosis.host.Refused } {
+        let n = (size + 262143) / 262144
+        let addr = mitosis.host.Libc.mmap(0,n*8,3,0x22,-1,0)
+        if addr == std.u64.MAX { fail mitosis.host.Refused { call: "mapping dirty log", code: errno() } }
+        defer { let _ = mitosis.host.Libc.unmap(addr,n*8) }
+        let request: [u64;2] = [0,addr]
+        let _ = good(Kernel.ioctl_words(c.vm,0x4010_ae42,mut request),"KVM_GET_DIRTY_LOG")?
+        if size > mitosis.virtio.LOW_RAM {
+            // The boundary is a whole number of 64-page bitmap words.
+            let high: [u64;2] = [2,addr + mitosis.virtio.LOW_RAM / 32768]
+            let _ = good(Kernel.ioctl_words(c.vm,0x4010_ae42,mut high),"KVM_GET_DIRTY_LOG (high RAM)")?
+        }
+        let bitmap: Vec<u64> = Vec.filled(n,0)
+        let _ = mitosis.host.Libc.copy_out(mut bitmap,addr,n*8)
+        bitmap
+    }
+
+    fn forget(w: mitosis.host.Window, fd: i32, offset: u64) fails { mitosis.host.Refused } { discard(w,fd,offset)? }
+
+    fn kind() -> u32 { mitosis.host.X86 }
+
+    fn create(count: u64, profile: mitosis.templates.Profile, windows: [mitosis.host.Window]) -> mitosis.host.Vcpu fails { mitosis.host.Refused } {
+        // O_RDWR | O_CLOEXEC
+        let kvm = good(mitosis.host.Libc.create(c"/dev/kvm", 0x80002, 0), "opening /dev/kvm")?
+        for cap in profile.caps {
+            if cap <= 0xffff_ffff && Kernel.ioctl(kvm,0xae03,cap) <= 0 {
+                fail mitosis.host.Refused { call: "missing CPU template KVM capability $cap", code: -1 }
+            }
+        }
+        let vm = good(Kernel.ioctl(kvm, VM_CREATE, 0), "KVM_CREATE_VM")?
+        let slot: u64 = 0
+        for w in windows {
+            let place: [u64; 4] = [slot | (if (slot == 0 || w.guest == mitosis.virtio.HIGH_RAM) && profile.track { 1 << 32 } else { 0 }), w.guest, w.size, w.host]
+            let _ = good(Kernel.ioctl_words(vm, SET_MEMORY, mut place), "KVM_SET_USER_MEMORY_REGION")?
+            slot += 1
+        }
+        let _ = good(Kernel.ioctl(vm, 0xae47, 0xfffb_d000), "KVM_SET_TSS_ADDR")?
+        let _ = good(Kernel.ioctl(vm, 0xae60, 0), "KVM_CREATE_IRQCHIP")?
+        let pit: [u64; 8] = [0; 8]
+        let _ = good(Kernel.ioctl_words(vm, 0x4040_ae77, mut pit), "KVM_CREATE_PIT2")?
+        let siblings: [i32;32] = [0;32]
+        for index in 0..count {
+        let cpu = good(Kernel.ioctl(vm, VCPU_CREATE, index), "KVM_CREATE_VCPU")?
+        let cpuid: [u64; 1281] = [0; 1281]
+        cpuid[0] = 256
+        let _ = good(Kernel.ioctl_words(kvm, 0xc008_ae05, mut cpuid), "KVM_GET_SUPPORTED_CPUID")?
+        profile.cpuid(profile.name,mut cpuid)?
+        topology(mut cpuid,index,count,profile.smt)?
+        let _ = good(Kernel.ioctl_words(cpu, 0x4008_ae90, mut cpuid), "KVM_SET_CPUID2")?
+        for change in profile.regs {
+            let item: [u64;3] = [1,change.addr,0]
+            if Kernel.ioctl_words(cpu,0xc008_ae88,mut item) != 1 { fail mitosis.host.Refused { call: "KVM_GET_MSRS template", code: -1 } }
+            item[2] = change.bits.apply(item[2])
+            if Kernel.ioctl_words(cpu,0x4008_ae89,mut item) != 1 { fail mitosis.host.Refused { call: "KVM_SET_MSRS template", code: -1 } }
+        }
+        siblings[index] = cpu
+        }
+        let cpu = siblings[0]
+        let gic: i32 = -1
+        let size = good(Kernel.ioctl(kvm, RUN_SIZE, 0), "KVM_GET_VCPU_MMAP_SIZE")?.to_u64()
+        let run = mitosis.host.Libc.mmap(0, size, 3, 1, cpu, 0)
+        if run == std.u64.MAX { fail mitosis.host.Refused { call: "mapping the processor", code: errno() } }
+        let _ = Kernel.mask(0, [KICKED], 0)
+        // struct kvm_signal_mask: a length, then the signals that stay blocked while the guest runs, unaligned: none.
+        let mask: [u64; 2] = [8, 0]
+        let _ = good(Kernel.ioctl_words(cpu, SIGNALS, mut mask), "KVM_SET_SIGNAL_MASK")?
+        let _ = mitosis.host.Libc.close(kvm)
+        mitosis.host.Vcpu { siblings, length: size, id: Kernel.thread().to_u64() | (mitosis.host.Libc.pid().to_u64() << 32), run, vm, cpu, gic, target: 0 }
+    }
+
+    fn secondary(root: mitosis.host.Vcpu, index: u64) -> mitosis.host.Vcpu fails { mitosis.host.Refused } {
+        let cpu = root.siblings[index]
+        let run = mitosis.host.Libc.mmap(0,root.length,3,1,cpu,0)
+        if run == std.u64.MAX { fail mitosis.host.Refused { call: "mapping secondary", code: errno() } }
+        let _ = Kernel.mask(0,[KICKED],0)
+        let mask: [u64; 2] = [8,0]
+        let _ = good(Kernel.ioctl_words(cpu,SIGNALS,mut mask),"KVM_SET_SIGNAL_MASK")?
+        mitosis.host.Vcpu { index, length: root.length, id: Kernel.thread().to_u64() | (mitosis.host.Libc.pid().to_u64() << 32), run, vm: root.vm, cpu, gic: root.gic, target: 0 }
+    }
+    fn destroy(c: mitosis.host.Vcpu) { let _ = mitosis.host.Libc.unmap(c.run,c.length) }
+    fn affinity(root: mitosis.host.Vcpu, index: u64) -> u64 fails { mitosis.host.Refused } { let _ = root; index }
+    fn offset(c: mitosis.host.Vcpu) -> u64 fails { mitosis.host.Refused } { let _ = c; 0 }
+    fn psci_reply(c: mitosis.host.Vcpu, value: u64) fails { mitosis.host.Refused } { let _ = c; let _ = value }
+    fn gic() -> (u64, u64) fails { mitosis.host.Refused } { (0, 0) }
+
+    fn start(c: mitosis.host.Vcpu, pc: u64, argument: u64) fails { mitosis.host.Refused } {
+        let s: [u64; 39] = [0; 39]
+        let _ = good(Kernel.ioctl_words(c.cpu, 0x8138_ae83, mut s), "KVM_GET_SREGS")?
+        // Flat code and data segments.
+        for i in 0..6u64 {
+            s[3*i] = 0
+            s[3*i+1] = if i == 0 { 0x010b_0008_ffff_ffff } else { 0x0103_0010_ffff_ffff }
+            s[3*i+2] = if i == 0 { 0x0000_0001_0101_0000 } else { 0x0000_0001_0001_0100 }
+        }
+        s[28] = 0x8000_0031
+        s[30] = 0x9000
+        s[31] = 0x20
+        s[33] = 0x500
+        let _ = good(Kernel.ioctl_words(c.cpu, 0x4138_ae84, mut s), "KVM_SET_SREGS")?
+        let g: [u64; 18] = [0; 18]
+        g[4] = argument
+        g[6] = 0x8000
+        g[16] = pc
+        g[17] = 2
+        let _ = good(Kernel.ioctl_words(c.cpu, 0x4090_ae82, mut g), "KVM_SET_REGS")?
+    }
+
+    fn run(mut c: mitosis.host.Vcpu) -> mitosis.host.Exit fails { mitosis.host.Refused } {
+        loop {
+            let done = Kernel.ioctl(c.cpu, RUN, 0)
+            if done < 0 {
+                let why = errno()
+                // EINTR. EAGAIN asks to try again.
+                if why == 4 {
+                    while Kernel.take([KICKED], 0, [0, 0]) == KICK {}
+                    return .Kicked
+                }
+                if why == 11 { continue }
+                fail mitosis.host.Refused { call: "KVM_RUN", code: why }
+            }
+            // struct kvm_run: the reason is at 8, and what belongs to it from 32.
+            let x: [u64; 7] = [0; 7]
+            let _ = mitosis.host.Libc.copy_out(mut x, c.run, 56)
+            match x[1] & 0xffff_ffff {
+                2 => {
+                    let port = (x[4] >> 16) & 0xffff
+                    let width = (x[4] >> 8) & 255
+                    let at = c.run + x[5]
+                    if x[4] >> 32 != 1 { fail mitosis.host.Refused { call: "repeated port IO", code: -1 } }
+                    let data: [u8; 4] = [0; 4]
+                    if x[4] & 255 == 0 {
+                        if port >= 0x3f8 && port < 0x400 {
+                            c.target = x[5].to_u32()
+                            return .Read { address: 0x0900_0000 + port - 0x3f8, width }
+                        }
+                        if port == 0x64 { let _ = mitosis.host.Libc.copy_in(at, [4, 0, 0, 0], width); continue }
+                        if port == 0x608 {
+                            c.target = x[5].to_u32()
+                            return .Read { address: 0x608, width }
+                        }
+                        if port == 0x609 {
+                            data[0] = 1
+                            let _ = mitosis.host.Libc.copy_in(at, data, width)
+                        } else if port >= 0x600 && port <= 0x605 {
+                            if port == 0x602 { data[0] = 0x20 }
+                            if port == 0x604 { data[0] = 1 }
+                            let _ = mitosis.host.Libc.copy_in(at, data, width)
+                        } else { let _ = mitosis.host.Libc.copy_in(at, [255, 255, 255, 255], width) }
+                    } else {
+                        let _ = mitosis.host.Libc.copy_bytes(mut data, at, width)
+                        if port >= 0x3f8 && port < 0x400 { return .Write { address: 0x0900_0000 + port - 0x3f8, width, value: data[0].to_u64() } }
+                        if port == 0x64 && data[0] == 254 || port == 0xcf9 { return .Reset }
+                        if port == 0x608 { return .Write { address: 0x608, width, value: data[0].to_u64() } }
+                        if port == 0x604 && data[1] & 0x20 != 0 { return .Off }
+                    }
+                }
+                8 => return .Reset
+                6 => {
+                    let width = x[6] & 0xff
+                    if x[4] < 0xcc00_0000 || x[4] >= 0xcc40_1000 {
+                        return .Strange { what: "unknown MMIO", syndrome: 0, pc: 0, address: x[4] }
+                    }
+                    if (x[6] >> 32) & 0xff == 0 { return .Read { address: x[4] - 0xc000_0000, width } }
+                    return .Write { address: x[4] - 0xc000_0000, width, value: if width >= 8 { x[5] } else { x[5] & ((1 << (width * 8)) - 1) } }
+                }
+                10 => return .Kicked
+                24 => return if x[4] & 0xffff_ffff == 2 { .Reset } else { .Off }
+                other => return .Strange { what: "KVM exit $other", syndrome: x[4], pc: 0, address: x[5] }
+            }
+        }
+    }
+
+    /// KVM hands the value to the guest when it next runs.
+    fn answer(mut c: mitosis.host.Vcpu, value: u64) fails { mitosis.host.Refused } { let _ = mitosis.host.Libc.copy_words(c.run + (if c.target == 0 { 40 } else { c.target.to_u64() }), [value], if c.target == 0 { 8 } else { 1 }); c.target = 0 }
+
+    fn line(c: mitosis.host.Vcpu, spi: u32, level: bool) fails { mitosis.host.Refused } {
+        let l: [u64; 1] = [mitosis.machine.pic_irq(spi) | (if level { 1 << 32 } else { 0 })]
+        let _ = good(Kernel.ioctl_words(c.vm, IRQ_LINE, mut l), "KVM_IRQ_LINE")?
+    }
+
+    /// tgkill
+    fn kick(id: u64) { let _ = Kernel.tell(234, (id >> 32).to_i64(), (id & 0xffff_ffff).to_i64(), KICK.to_i64()) }
+
+    fn freeze(c: mitosis.host.Vcpu) -> Vec<u8> fails { mitosis.host.Refused } {
+        // Finish the last port or MMIO access before reading registers.
+        let _ = mitosis.host.Libc.copy_in(c.run + 1, [1], 1)
+        let done = Kernel.ioctl(c.cpu, RUN, 0)
+        let _ = mitosis.host.Libc.copy_in(c.run + 1, [0], 1)
+        if done >= 0 || errno() != 4 { fail mitosis.host.Refused { call: "finishing an access", code: done } }
+        let empty: [u8; 0] = []
+        transfer(c, false, empty)?
+    }
+
+    fn thaw(c: mitosis.host.Vcpu, state: [u8], offset: u64) fails { mitosis.host.Refused } {
+        let _ = offset
+        let _ = transfer(c, true, state)?
+    }
+}
+
+priv fn transfer(c: mitosis.host.Vcpu, loading: bool, state: [u8]) -> Vec<u8>
+    needs { Kernel, mitosis.host.Libc } fails { mitosis.host.Refused } {
+    let r = std.bytes.Reader.new(state)
+    let out = std.bytes.Bytes.new()
+    // XSAVE2 is VM-specific. Never let KVM write past our buffer.
+    let bytes = good(Kernel.ioctl(c.vm, 0xae03, 208), "KVM_CAP_XSAVE2")?.to_u64()
+    if bytes < 4096 || bytes > 65536 { fail mitosis.host.Refused { call: "unsupported KVM_CAP_XSAVE2 size", code: -1 } }
+    // Require the same guest CPU model, including component offsets and feature bits.
+    let model: [u64; 1281] = [0; 1281]
+    // CPUID depends on guest CR4 and XCR0. Compare the original supported model instead.
+    let k = good(mitosis.host.Libc.create(c"/dev/kvm", 0x80002, 0), "opening /dev/kvm")?
+    model[0] = 256
+    let ret = Kernel.ioctl_words(k, 0xc008_ae05, mut model)
+    let _ = mitosis.host.Libc.close(k)
+    let _ = good(ret, "KVM_GET_SUPPORTED_CPUID")?
+    // KVM reports host topology for the calling thread. Ignore its APIC ID.
+    for j in 0..model[0] {
+        let at = 1 + 5*j
+        let leaf = model[at] & 0xffff_ffff
+        if leaf == 1 { model[at+2] = model[at+2] & 0x00ff_ffff }
+        if leaf == 0xb || leaf == 0x1f { model[at+3] = model[at+3] & 0xffff_ffff_0000_0000 }
+        if leaf == 0x8000_001e { model[at+1] = model[at+1] & 0xffff_ffff; model[at+2] = 0 }
+    }
+    for i in 0..(2 + 5 * model[0]) {
+        let expected = if i == 0 { bytes } else { model[i-1] }
+        if loading {
+            if r.u64_le() != .Some(expected) { fail mitosis.host.Refused { call: "incompatible x86 CPU or XSAVE layout at word $i", code: -1 } }
+        } else { out.push_u64_le(expected) }
+    }
+    // Restore the interrupt controllers and clock before the vCPU.
+    let parts: [(i32, u64, u64, u64); 13] = [
+        (c.vm, 0xc208_ae62, 0x8208_ae63, 0)
+        (c.vm, 0xc208_ae62, 0x8208_ae63, 1)
+        (c.vm, 0xc208_ae62, 0x8208_ae63, 2)
+        (c.vm, 0x8070_ae9f, 0x4070_aea0, 0)
+        (c.vm, 0x8030_ae7c, 0x4030_ae7b, 0)
+        (c.cpu, 0x8138_ae83, 0x4138_ae84, 0)
+        (c.cpu, 0x8090_ae81, 0x4090_ae82, 0)
+        (c.cpu, 0x9000_aecf, 0x5000_aea5, 0)
+        (c.cpu, 0x8188_aea6, 0x4188_aea7, 0)
+        (c.cpu, 0x8400_ae8e, 0x4400_ae8f, 0)
+        (c.cpu, 0x8080_aea1, 0x4080_aea2, 0)
+        (c.cpu, 0x8004_ae98, 0x4004_ae99, 0)
+        (c.cpu, 0x8040_ae9f, 0x4040_aea0, 0)
+    ]
+    // Keep the wire layout. Install LAPIC before MSRs (including TSC
+    // deadline), then MP state and pending events after all registers.
+    let mp: [u64;1] = [0]
+    let events: [u64;8] = [0;8]
+    for (fd, get, set, chip) in parts {
+        if fd == c.vm && c.index != 0 { continue }
+        let data: [u64; 8192] = [0; 8192]
+        let count = if get == 0x9000_aecf { (bytes + 7) / 8 } else { (((get >> 16) & 0x3fff) + 7) / 8 }
+        data[0] = chip
+        if loading {
+            for i in 0..count {
+                let .Some(word) = r.u64_le() else { fail mitosis.host.Refused { call: "short x86 state", code: -1 } }
+                data[i] = word
+            }
+            if set == 0x4030_ae7b { data[1] = 0 }
+        }
+        if loading && set == 0x4004_ae99 { mp[0] = data[0]; continue }
+        if loading && set == 0x4040_aea0 { for i in 0..8u64 { events[i] = data[i] }; continue }
+        let op = if loading { set } else { get }
+        let _ = good(Kernel.ioctl_words(fd, op, mut data), "KVM state $op")?
+        if !loading { for i in 0..count { out.push_u64_le(data[i]) } }
+    }
+    let msrs: [u64; 2049] = [0; 2049]
+    if loading {
+        let .Some(n) = r.u64_le() else { fail mitosis.host.Refused { call: "missing MSRs", code: -1 } }
+        if n > 1024 || r.remaining() != n * 16 { fail mitosis.host.Refused { call: "bad MSR count", code: -1 } }
+        msrs[0] = n
+        for i in 0..(2*n) {
+            let .Some(word) = r.u64_le() else { fail mitosis.host.Refused { call: "short MSRs", code: -1 } }
+            msrs[i+1] = word
+        }
+    } else {
+        let kvm = good(mitosis.host.Libc.create(c"/dev/kvm", 0x80002, 0), "opening /dev/kvm")?
+        let ids: [u64; 513] = [0; 513]
+        ids[0] = 1024
+        let result = Kernel.ioctl_words(kvm, 0xc004_ae02, mut ids)
+        let _ = mitosis.host.Libc.close(kvm)
+        let _ = good(result, "KVM_GET_MSR_INDEX_LIST")?
+        msrs[0] = ids[0] & 0xffff_ffff
+        for i in 0..msrs[0] { msrs[1 + 2*i] = (ids[(i+1)/2] >> (32*((i+1)%2))) & 0xffff_ffff }
+    }
+    let n = good(Kernel.ioctl_words(c.cpu, if loading { 0x4008_ae89 } else { 0xc008_ae88 }, mut msrs), "KVM MSRs")?
+    if n.to_u64() != msrs[0] { fail mitosis.host.Refused { call: "incomplete MSRs", code: n } }
+    if loading {
+        let _ = good(Kernel.ioctl_words(c.cpu,0x4004_ae99,mut mp),"KVM_SET_MP_STATE")?
+        let _ = good(Kernel.ioctl_words(c.cpu,0x4040_aea0,mut events),"KVM_SET_VCPU_EVENTS")?
+    }
+    if !loading { for i in 0..(1 + 2*msrs[0]) { out.push_u64_le(msrs[i]) } }
+    out.into_vec()
+}
+
+/// KVM reports host topology. Keep guest APIC IDs stable across scheduling and restore.
+priv fn topology(mut t: [u64], id: u64, count: u64, smt: bool) fails { mitosis.host.Refused } {
+    // KVM may supply only subleaf zero. An indexed terminator matters for APs.
+    let amd = false
+    for j in 0..t[0] {
+        let a = 1+5*j
+        if t[a] == 0 { amd = t[a+2] & 0xffff_ffff == 0x6874_7541 }
+    }
+    for key in [11u64, 0x1_0000_000b, 0x2_0000_000b, 0x8000_001e] {
+        if key == 0x8000_001e && !amd { continue }
+        let found = false
+        for j in 0..t[0] { if t[1+5*j] == key { found = true } }
+        if !found {
+            if t[0] >= 256 { fail mitosis.host.Refused { call: "no room for CPUID topology", code: -1 } }
+            t[1+5*t[0]] = key
+            t[0] += 1
+        }
+    }
+    let ht: u64 = if smt && count > 1 { 1 } else { 0 }
+    let shift: u64 = 0
+    while (1u64 << shift) < count { shift += 1 }
+    for j in 0..t[0] {
+        let a = 1+5*j
+        let leaf = t[a] & 0xffff_ffff
+        let sub = t[a] >> 32
+        if leaf == 1 {
+            t[a+2] = (t[a+2] & 0xffff_ffff_0000_ffff) | ((1u64 << shift) << 16) | (id << 24)
+            t[a+3] = (t[a+3] & ~0x1000_0000u64) | (if count > 1 { 0x1000_0000 } else { 0 })
+        }
+        if leaf == 0xb || leaf == 0x1f {
+            let width = if sub == 0 { ht } else if sub == 1 { 6 } else { 0 }
+            let n = if sub == 0 { 1u64 << ht } else if sub == 1 { count } else { 0 }
+            t[a+1] = 1 | (width << 32)
+            t[a+2] = n | ((sub | (if sub < 2 { (sub+1) << 8 } else { 0 })) << 32)
+            t[a+3] = id
+        }
+        if leaf == 0x8000_0008 { t[a+2] = (t[a+2] & 0xffff_0000_ffff_ffff) | ((count-1 | (7 << 12)) << 32) }
+        if leaf == 0x8000_001e {
+            t[a+1] = (t[a+1] & 0xffff_ffff) | (id << 32)
+            t[a+2] = (id >> ht) | (ht << 8)
+        }
+    }
+}

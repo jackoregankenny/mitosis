@@ -1,0 +1,1070 @@
+/// Agents in machines: `mitosis login`, `handoff`, `move` and `tell`. See docs/live.md.
+/// What happens inside the machine is in recipes/agent/live.py.
+namespace mitosis.live
+
+priv const HELP: str = """
+with a server running (see serve) and the agent machine built (see docs/live.md):
+mitosis login                          keep an API key for agents in machines (it asks for it, or reads it from a pipe)
+mitosis handoff FOLDER TASK            give a new agent in a machine a copy of FOLDER and a task, and get a patch back
+mitosis move [FOLDER]                  continue this folder's conversation in a machine, with the folder
+mitosis move --back ID                 bring the conversation and the changes back
+mitosis tell ID TASK                   say something more to the agent in a machine
+
+  --in DIR          the server's folder (default: MITOSIS_DIR, or ~/machines)
+  --from NAME       the saved machine to start from (default: agent)
+  --agent NAME      claude (the default), codex, or a program in the machine that reads its task from its input
+  --env NAME        give the agent this variable of your shell as well
+  --include PATH    take this along even if it looks secret or git ignores it (repeatable)
+  --history         take old commits along even if there was something like a key in them
+  --on HOST[:DIR]   use the server in DIR (default: machines) on another computer, over ssh
+  --look            only show what would go
+  --separate        use a new machine with an API key
+  --yes             do not ask (another computer always asks)
+  --branch NAME     put the changes on a new git branch too
+handoff:
+  --keep            leave the machine running afterwards
+move:
+  --session ID      which conversation (default: this one, or the folder's last one)
+  --task TEXT       what to do there. Several make several copies of the agent, with a task each
+  --memory          take the notes along that Claude Code keeps for the project, and your ~/.claude/CLAUDE.md
+  --anyway          copy even if the agent is in the middle of a turn
+  --ignored         save ignored output beside the project as a tar archive
+  --ignored-secrets include secret-looking output in that archive
+  --discard-ignored allow ending with ignored output left behind
+  --end             with --back: end the machine afterwards
+login:
+  --keep NAME       put the login into a new saved machine. Every copy of it can use the login
+"""
+
+priv const HELPER: str = "/usr/local/lib/mitosis/live.py"
+priv const MOST: u64 = 1 << 30
+
+priv struct Options {
+    dir: str = ""
+    host: str = ""
+    from: str = "agent"
+    agent: str = "claude"
+    env: Vec<str> = []
+    include: Vec<str> = []
+    history: bool = false
+    look: bool = false
+    separate: bool = false
+    yes: bool = false
+    branch: str = ""
+    keep: bool = false
+    session: str = ""
+    tasks: Vec<str> = []
+    memory: bool = false
+    anyway: bool = false
+    back: bool = false
+    ignored: bool = false
+    ignored_secrets: bool = false
+    discard_ignored: bool = false
+    end: bool = false
+    /// These two are for its own processes.
+    after_turn: bool = false
+    label: str = ""
+    rest: Vec<str> = []
+}
+
+/// What the machine is told.
+@derive(std.Json)
+priv struct Job { agent: str, folder: str, home: str, session: str, new: str, branch: str }
+
+/// What is remembered here about a machine with an agent.
+@derive(std.Json)
+priv struct Record {
+    id: str
+    /// The folder in live/ with how things were at the start.
+    key: str
+    host: str
+    moved: bool
+    agent: str
+    folder: str
+    session: str
+    new: str
+    /// The commit at the start, if any.
+    head: str
+    tree: str
+}
+
+priv fn bad(text: str) -> mitosis.console.Failure { mitosis.reach.bad(text) }
+
+priv fn note(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+priv fn quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+priv fn parsed(args: Vec<str>) -> Options needs { std.sys.Env } fails { mitosis.console.Failure } {
+    let o = Options {}
+    let i: u64 = 1
+    let login = args[0] == "login"
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("--") {
+            o.rest.push(a)
+            continue
+        }
+        match a {
+            "--history" => { o.history = true; continue }
+            "--look" => { o.look = true; continue }
+            "--separate" => { o.separate = true; continue }
+            "--yes" => { o.yes = true; continue }
+            "--memory" => { o.memory = true; continue }
+            "--anyway" => { o.anyway = true; continue }
+            "--back" => { o.back = true; continue }
+            "--ignored" => { o.ignored = true; continue }
+            "--ignored-secrets" => { o.ignored_secrets = true; continue }
+            "--discard-ignored" => { o.discard_ignored = true; continue }
+            "--end" => { o.end = true; continue }
+            "--after-turn" => { o.after_turn = true; continue }
+            "--keep" if !login => { o.keep = true; continue }
+            _ => {}
+        }
+        if i == args.len() { fail bad("$a needs a value") }
+        let v = args[i].clone()
+        i += 1
+        match a {
+            "--in" => { o.dir = v }
+            "--on" => { o.host = v }
+            "--from" => { o.from = v }
+            "--agent" => { o.agent = v }
+            "--env" => {
+                // Other users of this computer can see what is typed.
+                if v.contains("=") { fail bad("--env takes only the name of a variable that is set in your shell") }
+                o.env.push(v)
+            }
+            "--include" => o.include.push(v)
+            "--branch" => { o.branch = v }
+            "--session" => { o.session = v }
+            "--task" => o.tasks.push(v)
+            "--label" => { o.label = v }
+            "--keep" => { o.branch = v; o.keep = true }
+            _ => fail bad("there is no option $a")
+        }
+    }
+    if o.ignored_secrets && !o.ignored { fail bad("--ignored-secrets requires --ignored") }
+    if o.dir == "" { o.dir = std.sys.Env.var("MITOSIS_DIR") ?? "${std.sys.Env.var("HOME") ?? ""}/machines" }
+    if o.session != "" && !mitosis.session.good_id(o.session) { fail bad("${o.session} is not the ID of a conversation") }
+    if !mitosis.serve.good_name(o.from) { fail bad("there is no saved machine '${o.from}'") }
+    o
+}
+
+priv fn kind(agent: str) -> Option<mitosis.session.Agent> {
+    if agent == "claude" { .Some(.Claude) } else if agent == "codex" { .Some(.Codex) } else { .None }
+}
+
+// Logins. A value never appears on a command line, in a message or in a record.
+
+priv fn name_for(value: str) -> Option<str> {
+    if value.starts_with("sk-ant-oat") { return .None }
+    if value.starts_with("sk-ant-") { return .Some("ANTHROPIC_API_KEY") }
+    if value.starts_with("sk-") { return .Some("CODEX_API_KEY") }
+    .None
+}
+
+/// Reads one line without showing it.
+priv fn hidden() -> str needs { mitosis.host.Host } {
+    let before: [u64; 32] = [0; 32]
+    let tty = mitosis.host.Libc.tcgetattr(0, mut before) == 0
+    if !tty && mitosis.host.Libc.isatty(0) == 1 { return "" }
+    if tty {
+        let raw = before
+        mitosis.host.Libc.cfmakeraw(mut raw)
+        if mitosis.host.Libc.tcsetattr(0, 0, raw) != 0 { return "" }
+    }
+    defer { if tty { let _ = mitosis.host.Libc.tcsetattr(0, 0, before) } }
+    let out = std.bytes.Bytes.new()
+    let c: [u8; 1] = [0]
+    while out.len() < 16384 && mitosis.host.Libc.read(0, mut c) == 1 {
+        if c[0] == 3 { return "" }
+        if c[0] == '\r' || c[0] == '\n' || c[0] == 4 { break }
+        if c[0] == 127 { if out.len() > 0 { out.resize(out.len() - 1, 0) } } else { out.push_byte(c[0]) }
+    }
+    std.text.from_utf8_lossy(out.view_of()).trim().clone()
+}
+
+priv fn saved_logins(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$dir/login") catch { _e => "" }
+    [l.clone() for l in text.split("\n") if l.contains("=") && !l.starts_with("CLAUDE_CODE_OAUTH_TOKEN=")]
+}
+
+priv fn variable(entry: str) -> str { entry[..entry.find("=") ?? 0].clone() }
+
+priv fn login(o: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, mitosis.host.Host } fails { mitosis.console.Failure } {
+    if o.rest.len() > 1 { fail bad("a login is not typed on the command line, where others can see it. Run: mitosis login") }
+    if o.keep {
+        // One that is in the shell or was kept earlier.
+        let with = given(o, true)?
+        let id = begin_machine(o.from)?
+        let done = try {
+            let _ = mitosis.reach.call("PUT", "machines/$id/login", "$with${more(o)?}")?
+            let _ = mitosis.reach.call("POST", "machines/$id/snapshot", "{\"name\":${std.json.encode(o.branch)},\"keep_login\":true}")?
+        }
+        finish_machine(id)
+        done?
+        note("${o.branch} is saved, with a login in it. Every copy of it, and any program in a copy, can use that login. Do not share it.")
+        return 0
+    }
+    if mitosis.host.Libc.isatty(0) == 1 {
+        note("Paste an API key. It is not shown.")
+    }
+    let value = hidden()
+    if value == "" { fail bad("nothing was kept") }
+    for i in 0..value.len() { if value.byte(i) <= 32 || value.byte(i) > 126 { fail bad("that is not a token or a key: it has a space or a strange character in it") } }
+    let name = if o.rest.len() == 1 { o.rest[0].clone() } else { name_for(value) ?? "" }
+    if value.starts_with("sk-ant-oat") || name == "CLAUDE_CODE_OAUTH_TOKEN" { fail bad("sign in directly in Claude Code") }
+    if name == "" || name.contains("=") { fail bad("whose login is this? Say so with the variable that its program reads, like: mitosis login CODEX_ACCESS_TOKEN") }
+    let text = ""
+    for l in saved_logins(".") { if variable(l) != name { text = "$text$l\n" } }
+    mitosis.outside.unlink("login.new")?
+    mitosis.outside.save("login.new", std.bytes.of_str("$text$name=$value\n"))?
+    if !mitosis.outside.rename("login.new", "login")? { fail bad("the login could not be kept") }
+    note("kept as $name in ${o.dir}/login, which only you can read. Delete that file to forget it.")
+    0
+}
+
+/// The variables that the agent gets, each on a line. Only those that it signs in with.
+priv fn given(o: Options, any: bool) -> str needs { std.sys.Fs, std.sys.Env } fails { mitosis.console.Failure } {
+    let kept = saved_logins(o.dir)
+    let out = ""
+    for (agent, names) in [("claude", "ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN"), ("codex", "CODEX_API_KEY CODEX_ACCESS_TOKEN")] {
+        if !any && o.agent != agent { continue }
+        for n in names.split(" ") {
+            let v = std.sys.Env.var(n) ?? ""
+            if v == "" { for l in kept { if variable(l) == n { v = l[n.len() + 1..].clone() } } }
+            // One is enough: with two, the program would choose, and might send a bill.
+            if v.starts_with("sk-ant-oat") || v.contains("\n") { fail bad("invalid API key") }
+            if v != "" { out = "$out$n=$v\n"; break }
+        }
+    }
+    if any && out == "" { fail bad("there is no login to put in. Run `mitosis login` first") }
+    out
+}
+
+/// The variables that were asked for.
+priv fn more(o: Options) -> str needs { std.sys.Env } fails { mitosis.console.Failure } {
+    let out = ""
+    for n in o.env {
+        if n == "CLAUDE_CODE_OAUTH_TOKEN" { fail bad("sign in directly in Claude Code") }
+        let .Some(v) = std.sys.Env.var(n) else { fail bad("$n is not set in this shell") }
+        if v.contains("\n") || v.starts_with("sk-ant-oat") { fail bad("$n cannot be given") }
+        out = "$out$n=$v\n"
+    }
+    out
+}
+
+// Machines.
+
+priv fn begin_machine(from: str) -> str needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    let v = mitosis.reach.json("POST", "machines", "{\"from\":${std.json.encode(from)},\"internet\":true}") catch { mitosis.console.Failure { text } => fail bad(if text.starts_with("there is no snapshot") { "there is no saved machine $from. docs/live.md says how to make it" } else { text }) }
+    ids_in(v)?[0].clone()
+}
+
+priv fn ids_in(v: std.json.Value) -> Vec<str> fails { mitosis.console.Failure } {
+    let out: Vec<str> = []
+    for id in mitosis.reach.each(v, "machines", "id") { if mitosis.serve.good_name(id) { out.push(id.clone()) } }
+    if out.len() == 0 { fail bad("the server makes no sense: is it another version?") }
+    out
+}
+
+priv fn finish_machine(id: str) needs { mitosis.host.Host } { let _ = try mitosis.reach.call("DELETE", "machines/$id", "") }
+
+priv fn helper(id: str, what: Vec<str>) -> str needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    let cmd: Vec<str> = ["python3".clone(), HELPER.clone()]
+    if id.contains("-work-") { cmd.push(id.clone()) }
+    cmd.append_cloned(what)
+    let r = mitosis.reach.run(physical(id), cmd, "", false, "")?
+    if r.code != 0 {
+        let why = mitosis.reach.plain(r.err).trim().clone()
+        fail bad(if why == "" { "the machine could not do that. Is it made from recipes/agent?" } else { why })
+    }
+    r.out
+}
+
+/// Lets a process go on by itself.
+priv fn release(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match (move child).detach() {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: left, .. }) => left.abort()
+    }
+}
+
+/// Opens a way to the server on another computer, and makes its socket the api.sock of the current folder.
+/// Returns the process that keeps it open, for `hang_up`. Without a host the server is here already.
+priv struct Tunnel { pid: i32 = 0, place: str = "" }
+
+priv fn dial(host: str, dir: str) -> Tunnel needs { std.sys.Fs, std.sys.Process, mitosis.host.Host } fails { mitosis.console.Failure } {
+    if host == "" { return Tunnel {} }
+    let at = host.find(":") ?? host.len()
+    let name = host[..at].clone()
+    let there = if at < host.len() { host[at + 1..].clone() } else { "machines" }
+    if name == "" || name.starts_with("-") || name.contains(" ") || name.contains("\n") || there == "" { fail bad("--on takes HOST or HOST:DIR, not $host") }
+    let full = mitosis.pack.line(["ssh", "-o", "StrictHostKeyChecking=ask", "-T", "--", name.clone(), "cd ${quoted(there)} && pwd"], ".")
+    if !full.starts_with("/") || full.contains("\n") || full.contains(":") { fail bad("ssh could not find the folder $there on $name") }
+    if full.len() > 90 { fail bad("$full is too long a path for ssh. A short link to it on $name would do") }
+    // The path of a socket must be short and, for ssh, whole. Nobody else can open this folder.
+    let place = "/tmp/mitosis-${mitosis.session.fresh()}"
+    mitosis.outside.folder(place)?
+    mitosis.outside.enter(place) catch { e => {
+        std.sys.Fs.remove_tree(place) catch { _e => () }
+        fail e
+    } }
+    let c = std.sys.argv_command(["ssh", "-o", "StrictHostKeyChecking=ask", "-N", "-T", "-o", "ExitOnForwardFailure=yes", "-o", "StreamLocalBindMask=0177", "-L", "$place/api.sock:$full/api.sock", "--", name.clone()])
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true }) catch { _e => { hang_up(Tunnel { place: place.clone() }, dir); fail bad("cannot start ssh") } }
+    let pid = child.pid().to_i32()
+    release(move child)
+    for _i in 0..600u64 {
+        if std.sys.Fs.exists("api.sock") ?? false { return Tunnel { pid, place: place.clone() } }
+        let status: [i32; 1] = [0]
+        if mitosis.host.Libc.reap(pid, mut status, 1) == pid {
+            hang_up(Tunnel { place: place.clone() }, dir)
+            fail bad("ssh could not reach the server on $name")
+        }
+        rest(100)
+    }
+    hang_up(Tunnel { pid, place: place.clone() }, dir)
+    fail bad("the server on $name does not answer over ssh")
+}
+
+priv fn rest(ms: i32) needs { mitosis.host.Host } {
+    let none: [u64; 1] = [0]
+    let _ = mitosis.host.Libc.poll(mut none, 0, ms)
+}
+
+priv fn hang_up(ssh: Tunnel, dir: str) needs { std.sys.Fs, mitosis.host.Host } {
+    if ssh.pid > 0 { let _ = mitosis.host.Libc.kill(ssh.pid, 15) }
+    let place = ssh.place.clone()
+    let _ = try mitosis.outside.enter(dir)
+    if place != "" { std.sys.Fs.remove_tree(place) catch { _e => () } }
+}
+
+// What is remembered.
+
+priv fn keep_record(dir: str, r: Record) needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    mitosis.outside.save("$dir/live/${r.id}.json", std.bytes.of_str(std.json.encode(r)))?
+}
+
+priv fn record(dir: str, id: str) -> Record needs { std.sys.Fs } fails { mitosis.console.Failure } {
+    if !mitosis.serve.good_name(id) { fail bad("there is no machine '$id'") }
+    let text = std.sys.Fs.read("$dir/live/$id.json") catch { _e => fail bad("nothing was moved or handed to a machine $id from here") }
+    std.json.decode_bytes<Record>(text) catch { _e => fail bad("$dir/live/$id.json is damaged") }
+}
+
+// There.
+
+priv fn size(bytes: u64) -> str {
+    if bytes >= 1 << 20 { "${std.text.fmt_f64_fixed(bytes.to_f64() / 1048576.0, 1)} MB" } else { "${(bytes + 1023) / 1024} KB" }
+}
+
+priv fn some(names: Vec<str>) -> str {
+    let out = ""
+    for i in 0..std.num.min(names.len(), 8) { out = if i == 0 { names[i].clone() } else { "$out, ${names[i]}" } }
+    mitosis.reach.plain(if names.len() > 8 { "$out and ${names.len() - 8} more" } else { out }).replace("\n", "?")
+}
+
+/// Waits until the agent has ended its turn and its file is quiet.
+priv fn wait_for_turn(a: mitosis.session.Agent, file: str) -> bool needs { std.sys.Fs, mitosis.host.Host } {
+    let last: i64 = -1
+    // Ten minutes.
+    for _i in 0..400u64 {
+        let s = std.sys.Fs.stat(file) catch { _e => return false }
+        if s.modified.ns == last && mitosis.session.settled(a, std.sys.Fs.read(file) catch { _e => return false }) { return true }
+        last = s.modified.ns
+        rest(1500)
+    }
+    false
+}
+
+priv fn copy(from: str, to: str) -> bool needs { std.sys.Process } { mitosis.pack.ask(["cp", "-R", from.clone(), to.clone()], ".") is .Some(_) }
+
+/// Copies the conversation next to its new place, up to the last whole line.
+priv fn stage(o: Options, s: mitosis.session.Session, to: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, mitosis.host.Host } fails { mitosis.console.Failure } {
+    let cut = s.place.rfind("/") ?? 0
+    std.sys.Fs.make_dir_all("$to/${s.place[..cut]}") catch { _e => fail bad("cannot make $to") }
+    let text = std.sys.Fs.read(s.file) catch { _e => fail bad("cannot read the conversation") }
+    mitosis.outside.save("$to/${s.place}", mitosis.session.whole(text))?
+    let beside = s.file[..s.file.len() - 6].clone()
+    if std.sys.Fs.exists(beside) ?? false { if !copy(beside, "$to/${s.place[..s.place.len() - 6]}") { fail bad("cannot copy $beside") } }
+    if !o.memory || o.agent != "claude" { return }
+    let notes = "${s.file[..s.file.rfind("/") ?? 0]}/memory"
+    if std.sys.Fs.exists(notes) ?? false { let _ = copy(notes, "$to/${s.place[..cut]}/memory") }
+    let own = "${std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? "${std.sys.Env.var("HOME") ?? ""}/.claude"}/CLAUDE.md"
+    if std.sys.Fs.exists(own) ?? false { let _ = copy(own, "$to/.claude/CLAUDE.md") }
+}
+
+priv fn files_in(top: str, path: str, links: bool, mut out: Vec<str>) needs { std.sys.Fs } {
+    let none: Vec<std.sys.DirEntry> = []
+    for e in std.sys.Fs.list(if path == "" { top.clone() } else { "$top/$path" }) catch { _e => none } {
+        let p = if path == "" { e.name.clone() } else { "$path/${e.name}" }
+        if e.kind == .Dir { files_in(top, p, links, mut out) } else if e.kind == .File || (links && e.kind == .Symlink) { out.push(p) }
+    }
+}
+
+/// Does the person agree?
+priv fn agreed(o: Options) -> bool needs { std.sys.Stdio, mitosis.host.Host } fails { mitosis.console.Failure } {
+    let tty = mitosis.host.Libc.isatty(0) == 1
+    if o.host == "" && o.yes { return true }
+    if !tty {
+        if o.host != "" { fail bad("this would leave this computer, so a person has to say yes on a terminal") }
+        fail bad("add --yes if this is right")
+    }
+    note(if o.host != "" { "All of this, the login too, leaves this computer and goes to ${o.host}. Type yes to send it:" } else { "Go? (y/n)" })
+    let buf: [u8; 64] = [0; 64]
+    let n = mitosis.host.Libc.read(0, mut buf)
+    let said = std.text.ascii_lower_str(std.text.from_utf8_lossy(buf[..std.num.max(n, 0).to_u64()])).trim().clone()
+    said == "yes" || (o.host == "" && said == "y")
+}
+
+priv fn physical(id: str) -> str { id[..id.find("-work-") ?? id.len()].clone() }
+priv fn slot(id: str) -> str { if id.contains("-work-") { "/var/mitosis/$id" } else { "/var/mitosis" } }
+
+priv fn native_login(from: str, agent: str, home: str, dir: str) -> str
+    needs { std.sys.Fs, std.sys.Stdio, mitosis.host.Host } fails { mitosis.console.Failure } {
+    let lock = mitosis.outside.open("home.lock", .Appending)?
+    defer { let _ = mitosis.host.Libc.close(lock) }
+    if !mitosis.host.Os.claim(lock) { fail bad("another home sign-in is in progress") }
+    let existing = std.sys.Fs.read_text("home.id") catch { _e => "" }
+    let id = existing.clone()
+    if id != "" {
+        if !mitosis.serve.good_name(id) || !(std.sys.Fs.exists("machines/$id/private") ?? false) { fail bad("private machine missing. Check home.id") }
+        let v = mitosis.reach.json("GET", "machines/$id", "")?
+        if mitosis.reach.text_in(v, "state") == .Some("off") { fail bad("home machine stopped. Remove the old home and sign in again. See docs/signin.md") }
+        if mitosis.reach.text_in(v, "state") == .Some("paused") { let _ = mitosis.reach.call("POST", "machines/$id/resume", "")? }
+        if std.sys.Fs.exists("machines/$id/$agent.ready") ?? false { return id.clone() }
+    }
+    if mitosis.host.Libc.isatty(0) != 1 { fail bad("sign in on a terminal or use mitosis login with an API key") }
+    if id == "" { id = begin_machine(from)? }
+    let ok = false
+    defer { if !ok && existing == "" { finish_machine(id) } }
+    if existing == "" {
+        let _ = mitosis.reach.call("PUT", "machines/$id/login?private", "")?
+        let prepare = mitosis.reach.run(id, ["sh", "-ec", "rm -f /etc/sudoers.d/agent; install -d -o agent -g agent -m 700 \"$1\"", "sh", home.clone()], "", false, "")?
+        if prepare.code != 0 { fail bad("could not prepare the agent home") }
+    }
+    let cmd: Vec<str> = ["sudo", "-u", "agent", "env", "HOME=$home", agent.clone()]
+    if agent == "claude" { cmd.append_cloned(["auth", "login"]) } else { cmd.append_cloned(["login", "--device-auth"]) }
+    if mitosis.mcp.shell(".", id, cmd)? != 0 { fail bad("sign-in failed or cancelled") }
+    mitosis.outside.save("machines/$id/$agent.ready", [])?
+    if existing == "" { mitosis.outside.save("home.id", std.bytes.of_str(id))? }
+    ok = true
+    id.clone()
+}
+
+/// Until the move is published the child owns cleanup if the CLI disappears.
+/// The private pipe carries the local reservation followed by a commit byte.
+priv fn guard_pack(work: str) -> (i32, i32) needs { std.sys.Fs, mitosis.host.Host } fails { mitosis.console.Failure } {
+    let ends: [i32; 2] = [0, 0]
+    if mitosis.host.Libc.pipe(mut ends) != 0 { fail bad("cannot protect packing") }
+    let pid = mitosis.host.Libc.fork()
+    if pid == 0 {
+        let _ = mitosis.host.Libc.setsid()
+        let _ = mitosis.host.Libc.close(ends[1])
+        let byte: [u8; 1] = [0]
+        let reservation = std.bytes.Bytes.new()
+        while mitosis.host.Libc.read(ends[0], mut byte) == 1 {
+            if byte[0] == 0 { mitosis.host.Libc.exit(0) }
+            reservation.push_byte(byte[0])
+        }
+        let handle = std.text.from_utf8_lossy(reservation.view_of())
+        if handle != "" && mitosis.serve.good_name(handle) {
+            if handle.contains("-work-") { let _ = try helper(handle, ["discard"]) }
+            else { mitosis.serve.abandon(handle) }
+            let _ = try mitosis.outside.unlink("live/$handle.json")
+        }
+        std.sys.Fs.remove_tree(work) catch { _e => () }
+        mitosis.host.Libc.exit(0)
+    }
+    let _ = mitosis.host.Libc.close(ends[0])
+    if pid < 0 {
+        let _ = mitosis.host.Libc.close(ends[1])
+        fail bad("cannot protect packing")
+    }
+    (pid, ends[1])
+}
+
+priv fn packed(pid: i32, fd: i32) needs { mitosis.host.Host } {
+    let _ = mitosis.host.Libc.write(fd, [0])
+    let _ = mitosis.host.Libc.close(fd)
+    let status: [i32; 1] = [0]
+    let _ = mitosis.host.Libc.reap(pid, mut status, 0)
+}
+
+priv fn pack_project(o: Options, folder: str, look: mitosis.pack.Pack, work: str, session: Option<mitosis.session.Session>) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, mitosis.host.Host } fails { mitosis.console.Failure } {
+    mitosis.pack.tar(folder, look.files, "$work/list", "$work/files.tar")?
+    // Preserve the exact bytes that leave, even if the original changes.
+    // Build a private Git index only when a branch is requested.
+    let tree = if !look.git { "" } else if mitosis.outside.backup("$work/files.tar", "$work/baseline") { "deferred" } else { remember(folder, folder, look, work)? }
+    if look.git && look.no_history == "" && mitosis.pack.ask(["git", "bundle", "create", "-q", "$work/history", "HEAD"], folder) is .None { fail bad("git could not pack the approved history") }
+    if session is .Some(s) {
+        stage(o, s, "$work/stage")?
+        let files: Vec<str> = []
+        files_in("$work/stage", "", false, mut files)
+        mitosis.pack.tar("$work/stage", files, "$work/list", "$work/session.tar")?
+    }
+    tree
+}
+
+priv fn go(move o: Options, args: Vec<str>, moving: bool) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, mitosis.host.Host } fails { mitosis.console.Failure } {
+    let home = std.sys.Fs.resolve(std.sys.Env.var("HOME") ?? "") catch { _e => fail bad("HOME is not set") }
+    if std.sys.Env.var("MITOSIS_TIMING") is .Some(_) { note("timing start ${mitosis.host.Os.micros()}") }
+    let given_folder = if o.rest.len() > 0 { o.rest[0].clone() } else { "." }
+    let folder = std.sys.Fs.resolve(given_folder) catch { _e => fail bad("there is no folder $given_folder") }
+    if folder == "/" || folder == home || "$home/".starts_with("$folder/") { fail bad("$folder holds your whole home folder: choose a project in it") }
+    let agent = kind(o.agent)
+    // Paths from here on are whole.
+    mitosis.outside.enter(o.dir) catch { _e => fail bad("there is no server's folder ${o.dir}. Say which with --in DIR") }
+    let dir = std.sys.Fs.resolve(".") catch { _e => fail bad("cannot read ${o.dir}") }
+    o.dir = dir.clone()
+
+    let session: Option<mitosis.session.Session> = .None
+    if moving {
+        let .Some(a) = agent else { fail bad("only claude and codex keep conversations that can move") }
+        let own = std.sys.Env.var(if o.agent == "claude" { "CLAUDE_CODE_SESSION_ID" } else { "CODEX_THREAD_ID" }) ?? ""
+        session = mitosis.session.find(a, if o.session != "" { o.session } else { own }, folder)
+        let .Some(s) = session else { fail bad("${o.agent} has no conversation ${if o.session != "" { o.session.clone() } else { "in $folder" }}") }
+        if o.agent == "claude" && !s.place.contains("/${mitosis.session.project(folder)}/") { fail bad("that conversation belongs to another folder. Say which one: mitosis move FOLDER --session ${s.id}") }
+        if o.after_turn {
+            if !wait_for_turn(a, s.file) { fail bad("the agent did not end its turn, so nothing was moved") }
+            session = mitosis.session.find(a, s.id, folder)
+        } else if own == s.id && !o.look {
+            // It cannot be copied while it waits for this very command.
+            if o.host != "" { fail bad("this would leave this computer, so a person has to do it. End your turn, and ask them to run: mitosis move ${quoted(folder)} --session ${s.id} --on ${quoted(o.host)}") }
+            let with = given(o, false)?
+            show_plan(o, folder, session, look_at(o, folder, dir)?, "$with${more(o)?}")
+            if !agreed(o)? { fail bad("nothing was moved") }
+            if with == "" && !signed_in(o.from)? && !(std.sys.Fs.exists("home.id") ?? false) { fail bad("the agent would have no login there. Run `mitosis login` first") }
+            return move_after(o, args, folder, s.id, dir)?
+        } else if !o.anyway && !o.look && !mitosis.session.settled(a, std.sys.Fs.read(s.file) catch { _e => fail bad("cannot read the conversation") }) {
+            fail bad("the agent is in the middle of a turn. Wait for it to end, or stop it. If it is not running any more, add --anyway")
+        }
+    }
+
+    if std.sys.Env.var("MITOSIS_TIMING") is .Some(_) { note("timing scan ${mitosis.host.Os.micros()}") }
+    let look = look_at(o, folder, dir)?
+    let with = given(o, false)?
+    let extra = more(o)?
+    if std.sys.Env.var("MITOSIS_TIMING") is .Some(_) { note("timing question ${mitosis.host.Os.micros()}") }
+    show_plan(o, folder, session, look, "$with$extra")
+    if o.look { return 0 }
+    if (moving || o.host != "") && !o.after_turn && !agreed(o)? { fail bad("nothing was moved") }
+    if std.sys.Env.var("MITOSIS_TIMING") is .Some(_) { note("timing pack ${mitosis.host.Os.micros()}") }
+    let resident = ""
+    if moving && !o.separate && o.host == "" && with == "" && !signed_in(o.from)? {
+        if o.tasks.len() > 1 || extra != "" { fail bad("use --separate with a key for forks or extra variables") }
+        resident = native_login(o.from, o.agent, home, dir)?
+    }
+    if look.bytes > MOST { fail bad("the folder has more than ${MOST >> 30} GB in it") }
+
+    let key = "work-${mitosis.session.fresh()[..8]}"
+    let work = "$dir/live/$key"
+    mitosis.outside.folder(work)?
+    let started: Vec<str> = []
+    let ssh = Tunnel {}
+    let r = try {
+        let (pid, fd) = guard_pack(work)?
+        defer { packed(pid, fd) }
+        let tree = pack_project(o, folder, look, work, session)?
+        if std.sys.Env.var("MITOSIS_TIMING") is .Some(_) { note("timing machine ${mitosis.host.Os.micros()}") }
+        ssh = dial(o.host, dir)?
+        if resident == "" && agent is .Some(_) && with == "" && !signed_in(o.from)? { fail bad("the agent would have no login. Run `mitosis login` first") }
+        let id = if resident == "" { begin_machine(o.from)? } else { resident.clone() }
+        if std.sys.Env.var("MITOSIS_TIMING") is .Some(_) { note("timing send ${mitosis.host.Os.micros()}") }
+        let handle = if resident == "" { id.clone() } else { "$id-$key" }
+        let root = slot(handle)
+        started.push(handle.clone())
+        if o.host == "" && mitosis.host.Libc.write(fd, std.bytes.of_str(handle)) != handle.len().to_i64() { fail bad("lost cleanup process") }
+        if resident != "" && mitosis.reach.run(id, ["mkdir", "-m", "700", root.clone()], "", false, "")?.code != 0 { fail bad("cannot reserve workspace") }
+        if with != "" { let _ = mitosis.reach.call("PUT", "machines/$id/login", with)? }
+        if extra != "" { let _ = mitosis.reach.call("PUT", "machines/$id/login?more", extra)? }
+        let new = if o.agent == "claude" { mitosis.session.fresh() } else { "" }
+        let old = if session is .Some(s) { s.id.clone() } else { "" }
+        let job = Job { agent: o.agent.clone(), folder: folder.clone(), home: home.clone(), session: old.clone(), new: new.clone(), branch: look.branch.clone() }
+        if agent is .None { let _ = mitosis.reach.run(id, ["mkdir", "-p", "-m", "700", "/var/mitosis"], "", false, "")? }
+        let _ = mitosis.reach.call("PUT", "machines/$id/files?path=$root/job.json&mode=600", std.json.encode(job))?
+        for f in ["files.tar", "session.tar", "history"] { if std.sys.Fs.exists("$work/$f") ?? false { mitosis.reach.put(id, "$work/$f", "$root/$f")? } }
+        if std.sys.Env.var("MITOSIS_TIMING") is .Some(_) { note("timing unpack ${mitosis.host.Os.micros()}") }
+        let _ = helper(handle, ["place"])?
+        if std.sys.Env.var("MITOSIS_TIMING") is .Some(_) { note("timing placed ${mitosis.host.Os.micros()}") }
+        let count = std.num.max(o.tasks.len(), 1)
+        if count > 1 { started.append_cloned(ids_in(mitosis.reach.json("POST", "machines/$id/fork", "{\"count\":${count - 1},\"internet\":true}")?)?) }
+        for i in 0..started.len() {
+            // Each copy goes on under an ID of its own.
+            let own = if i == 0 || new == "" { new.clone() } else { mitosis.session.fresh() }
+            keep_record(dir, Record { id: started[i].clone(), key: key.clone(), host: o.host.clone(), moved: moving, agent: o.agent.clone(), folder: folder.clone(), session: old.clone(), new: own, head: if look.git { look.head.clone() } else { "" }, tree: tree.clone() })?
+        }
+    }
+    for f in ["files.tar", "session.tar", "history", "stage", "list"] { std.sys.Fs.remove_tree("$work/$f") catch { _e => () } }
+    if r is .Err(e) {
+        for id in started {
+            if resident != "" { let _ = try helper(id, ["discard"]) }
+            else if o.host == "" { mitosis.serve.abandon(id) }
+            else { finish_machine(id) }
+        }
+        hang_up(ssh, dir)
+        for id in started { let _ = try mitosis.outside.unlink("$dir/live/$id.json") }
+        std.sys.Fs.remove_tree(work) catch { _e => () }
+        fail e
+    }
+    hang_up(ssh, dir)
+    for id in started { note("machine $id has ${if moving { "the conversation and " } else { "" }}the folder") }
+    if o.tasks.len() == 0 {
+        note("""
+go on there:      mitosis tell ${started[0]} "what to do next"
+bring it back:    mitosis move --back ${started[0]}
+The conversation here is as it was. If both go on, they go separate ways.
+""")
+        return 0
+    }
+    if std.sys.Env.var("MITOSIS_TIMING") is .Some(_) { note("timing launch ${mitosis.host.Os.micros()}") }
+    let codes = talk(o, started, dir)?
+    let worst: u8 = 0
+    for i in 0..started.len() {
+        if codes[i] != 0 { worst = codes[i] }
+        if moving {
+            note("${started[i]}: bring it back with: mitosis move --back ${started[i]}")
+            continue
+        }
+        let branch = if o.branch == "" || started.len() == 1 { o.branch.clone() } else { "${o.branch}-${i + 1}" }
+        bring(record(dir, started[i])?, dir, branch, !o.keep && codes[i] == 0, o)?
+        if codes[i] != 0 { note("the agent stopped with ${codes[i]}, so machine ${started[i]} still runs") }
+    }
+    worst
+}
+
+priv fn signed_in(from: str) -> bool needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    let v = mitosis.reach.json("GET", "snapshots/$from", "")?
+    v.get_view("login") == .Some(std.json.Value.Bool { value: true })
+}
+
+priv fn look_at(o: Options, folder: str, dir: str) -> mitosis.pack.Pack needs { std.sys.Fs, std.sys.Process, mitosis.host.Host } fails { mitosis.console.Failure } {
+    if !(std.sys.Fs.exists("$dir/live") ?? false) { mitosis.outside.folder("$dir/live")? }
+    // It stays empty.
+    let none = "$dir/live/none.git"
+    if !(std.sys.Fs.exists(none) ?? false) && mitosis.pack.ask(["git", "init", "-q", "--bare", none.clone()], dir) is .None { fail bad("this needs git") }
+    mitosis.pack.look(folder, none, o.include, o.history)?
+}
+
+priv fn show_plan(o: Options, folder: str, session: Option<mitosis.session.Session>, p: mitosis.pack.Pack, with: str) needs { std.sys.Stdio } {
+    note("using the machine template ${o.from}${if o.host != "" { " on ${o.host}" } else { "" }}:")
+    note("  folder          $folder, ${p.files.len()} files, ${size(p.bytes)}")
+    if p.git { note("  git             ${if p.no_history == "" { "the commits of ${if p.branch == "" { "this commit" } else { p.branch.clone() }}" } else { "no old commits: ${p.no_history}" }}") }
+    if session is .Some(s) { note("  conversation    ${s.id}, ${size(s.bytes)}${if o.memory { ", with your notes" } else { "" }}") }
+    let names = ""
+    for l in with.split("\n") { if l != "" { names = "$names ${variable(l)}" } }
+    if names != "" { note("  login and such $names") }
+    if session is .Some(_) && o.host == "" && !o.separate && !with.contains("API_KEY=") && !with.contains("AUTH_TOKEN=") && !with.contains("ACCESS_TOKEN=") {
+        note("  sign-in         private home. Projects share one user and can see each other")
+    }
+    for f in p.explicit { note("  included        $f") }
+    note("stays here:")
+    if p.secret.len() > 0 { note("  looks secret    ${some(p.secret)}") }
+    if p.ignored.len() > 0 { note("  git ignores it  ${some(p.ignored)}") }
+    if p.odd.len() > 0 { note("  not a file      ${some(p.odd)}") }
+    if session is .Some(_) {
+        note("  this computer's programs, MCP servers, approvals and settings")
+        note("Files are judged by name only. The conversation goes as it is, with any secret that was typed or read in it.")
+    } else { note("Files are judged by name only.") }
+}
+
+/// Lets a process of its own do the move, once the agent that runs this has ended its turn.
+priv fn move_after(o: Options, args: Vec<str>, folder: str, id: str, dir: str) -> u8
+    needs { std.sys.Process, std.sys.Stdio, mitosis.host.Host } fails { mitosis.console.Failure } {
+    let me = std.sys.Process.self_path() catch { _e => fail bad("cannot find this program") }
+    let words: Vec<str> = [me.clone(), "move".clone(), folder.clone()]
+    // The rest as it was typed, but with whole paths.
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("--") { continue }
+        if a == "--separate" || a == "--history" || a == "--yes" || a == "--memory" || a == "--anyway" { if a != "--yes" { words.push(a) } } else {
+            if a != "--in" && a != "--session" { words.push(a); words.push(args[i].clone()) }
+            i += 1
+        }
+    }
+    words.append_cloned(["--in", dir.clone(), "--session", id.clone(), "--after-turn"])
+    let log = "$dir/live/$id.log"
+    let c = std.sys.argv_command(words)
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: log.clone(), append: true }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: true }) catch { _e => fail bad("cannot start a process") }
+    release(move child)
+    let text = """
+This conversation moves as soon as your turn ends. So end it now: say that you are moving, and call no more tools.
+${if o.tasks.len() > 0 { "The copy in the machine then starts on its task. You, here, should not work on it as well." } else { "The copy in the machine then waits for: mitosis tell ID TASK" }}
+The person can follow it with: tail -f ${quoted(log)}
+
+"""
+    let _ = mitosis.http.send(1, std.bytes.of_str(text))
+    0
+}
+
+/// Gives each machine its task, all at once. Returns how each ended.
+priv fn talk(o: Options, ids: Vec<str>, dir: str) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Process, mitosis.host.Host } fails { mitosis.console.Failure } {
+    if ids.len() == 1 { return [say(record(dir, ids[0])?, o.tasks[0], dir, "")?] }
+    let me = std.sys.Process.self_path() catch { _e => fail bad("cannot find this program") }
+    let pids: Vec<i32> = []
+    for i in 0..ids.len() {
+        let c = std.sys.argv_command([me.clone(), "tell", ids[i].clone(), "-", "--in", dir.clone(), "--label", "[${i + 1}] "])
+        let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }) catch { _e => fail bad("cannot start a process") }
+        child.write_all(std.bytes.of_str(o.tasks[i])) catch { _e => () }
+        child.close_stdin()
+        pids.push(child.pid().to_i32())
+        release(move child)
+    }
+    let out: Vec<u8> = []
+    for pid in pids {
+        let status: [i32; 1] = [-1]
+        let _ = mitosis.host.Libc.reap(pid, mut status, 0)
+        // The low byte tells of a signal, the next one is the exit code.
+        out.push(if status[0] & 0xff == 0 { (status[0] >> 8 & 0xff).to_u8() } else { 255 })
+    }
+    out
+}
+
+priv fn say(r: Record, task: str, dir: str, label: str) -> u8 needs { std.sys.Fs, std.sys.Process, mitosis.host.Host } fails { mitosis.console.Failure } {
+    let cmd: Vec<str> = ["python3".clone(), HELPER.clone()]
+    if r.id.contains("-work-") { cmd.push(r.id.clone()) }
+    cmd.push("run")
+    if r.new != "" { cmd.push(r.new.clone()) }
+    let ssh = dial(r.host, dir)?
+    let ran = try {
+        let result = mitosis.reach.run(physical(r.id), cmd, task, true, label)?
+        // Codex assigns its own ID on the first turn. Pin that ID once,
+        // before any later request can select a transcript for import.
+        let pin = "$dir/live/${r.id}.thread"
+        if r.moved && r.agent == "codex" && result.code == 0 && !(std.sys.Fs.exists(pin) ?? true) {
+            let bytes = mitosis.reach.get(physical(r.id), "${slot(r.id)}/job.json", 65536)?
+            let j = std.json.Value.parse(std.text.from_utf8_lossy(bytes)) catch { _e => fail bad("invalid Codex job") }
+            let id = mitosis.reach.text_in(j, "new") ?? ""
+            if !mitosis.session.good_id(id) || id == r.session { fail bad("invalid Codex thread") }
+            mitosis.outside.save(pin, std.bytes.of_str(id))?
+        }
+        result.code
+    }
+    hang_up(ssh, dir)
+    ran?
+}
+
+// And back.
+
+priv fn side(work: str, folder: str, index: str, words: Vec<str>) -> Vec<str> {
+    let out = ["env", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_INDEX_FILE=$work/$index",
+        "GIT_AUTHOR_NAME=Agent in a Mitosis machine", "GIT_AUTHOR_EMAIL=agent@mitosis.invalid", "GIT_COMMITTER_NAME=Agent in a Mitosis machine", "GIT_COMMITTER_EMAIL=agent@mitosis.invalid",
+        "git", "--git-dir", "$work/side.git", "--work-tree", folder.clone()]
+    out.append_cloned(words)
+    out
+}
+
+/// Notes how the files are now, in a git repository of our own that borrows from the folder's. For `--branch` later.
+priv fn remember(repo: str, folder: str, p: mitosis.pack.Pack, work: str) -> str needs { std.sys.Process, mitosis.host.Host } fails { mitosis.console.Failure } {
+    if !p.git { return "" }
+    let trouble = bad("git could not note how the files are")
+    if mitosis.pack.ask(["git", "init", "-q", "--bare", "$work/side.git"], folder) is .None { fail trouble }
+    let objects = mitosis.pack.line(["git", "rev-parse", "--path-format=absolute", "--git-path", "objects"], repo)
+    let at = "$work/side.git/objects/info/alternates"
+    mitosis.outside.unlink(at)?
+    mitosis.outside.save(at, std.bytes.of_str("$objects\n"))?
+    // Overlay only the packed paths. Missing entries (including gitlinks)
+    // belong to the recorded parent, even if the local checkout has moved on.
+    if mitosis.pack.ask(side(work, folder, "index", ["read-tree", p.head.clone()]), folder) is .None { fail trouble }
+    let list = std.bytes.Bytes.new()
+    for f in p.files { list.push_str("$f\0") }
+    let c = std.sys.argv_command(side(work, folder, "index", ["update-index", "--add", "-z", "--stdin"]))
+    std.sys.in_dir(mut c, folder)
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true }) catch { _e => fail trouble }
+    child.write_all(list.view_of()) catch { _e => () }
+    child.close_stdin()
+    if (child.wait() catch { _e => fail trouble }) != (.Code { code: 0 }) { fail trouble }
+    let tree = mitosis.pack.line(side(work, folder, "index", ["write-tree"]), folder)
+    if tree == "" { fail trouble }
+    tree
+}
+
+priv fn git(r: Record, work: str, words: Vec<str>) -> str needs { std.sys.Process } { mitosis.pack.line(side(work, r.folder, "index.back", words), r.folder) }
+
+/// Makes a new branch: how the files were, and on top of it what the agent changed. No file and no branch of yours changes.
+priv fn branch(move r: Record, move work: str, patch: str, name: str) needs { std.sys.Fs, std.sys.Process, mitosis.host.Host } fails { mitosis.console.Failure } {
+    if r.tree == "" { fail bad("${r.folder} is not a git repository with commits, so there is only the patch") }
+    if name.starts_with("-") || mitosis.pack.ask(["git", "check-ref-format", "--branch", name.clone()], r.folder) is .None { fail bad("$name cannot be the name of a branch") }
+    let existing = mitosis.pack.line(["git", "rev-parse", "-q", "--verify", "refs/heads/$name"], r.folder)
+    let receipt = "$work/${r.id}.published"
+    let previous = std.sys.Fs.read_text(receipt) catch { _e => "" }
+    if existing != "" && !previous.starts_with("$name\n$existing\n") { fail bad("there is a branch $name already") }
+    let scratch = "$work/import-${mitosis.session.fresh()}"
+    defer { std.sys.Fs.remove_tree(scratch) catch { _e => () } }
+    if r.tree == "deferred" {
+        mitosis.outside.folder(scratch)?
+        let base = "$scratch/base"
+        mitosis.outside.folder(base)?
+        if mitosis.pack.ask(["tar", "-xf", "$work/baseline"], base) is .None { fail bad("cannot unpack the original folder") }
+        let p = mitosis.pack.Pack { git: true, head: r.head.clone() }
+        files_in(base, "", true, mut p.files)
+        work = scratch.clone()
+        r.tree = remember(r.folder, base, p, work)?
+    }
+    let from = r.head.clone()
+    if git(r, work, ["rev-parse", "${r.head}^{tree}"]) != r.tree { from = git(r, work, ["commit-tree", r.tree.clone(), "-p", r.head.clone(), "-m", "How the files were when the agent started"]) }
+    if mitosis.pack.ask(side(work, r.folder, "index.back", ["read-tree", r.tree.clone()]), r.folder) is .None { fail bad("cannot restore the starting tree") }
+    if mitosis.pack.ask(side(work, r.folder, "index.back", ["apply", "--cached", "--allow-empty", patch.clone()]), r.folder) is .None { fail bad("the patch does not fit how the files were") }
+    let tree = git(r, work, ["write-tree"])
+    // A prior attempt may have published the branch before losing the server.
+    // Reuse it only if both its current commit and the new patch tree match.
+    if existing != "" {
+        if tree != "" && previous == "$name\n$existing\n$tree" { return }
+        fail bad("the workspace changed since $name was published. Choose a new branch")
+    }
+    let done = git(r, work, ["commit-tree", tree.clone(), "-p", from, "-m", "What the agent in machine ${r.id} changed"])
+    if done == "" { fail bad("git could not make the branch") }
+    let _ = git(r, work, ["update-ref", "refs/heads/out", done.clone()])
+    let pending = "$scratch/receipt"
+    if !(std.sys.Fs.exists(scratch) ?? false) { mitosis.outside.folder(scratch)? }
+    mitosis.outside.save(pending, std.bytes.of_str("$name\n$done\n$tree"))?
+    if !mitosis.outside.rename(pending, receipt)? { fail bad("cannot record branch") }
+    if mitosis.pack.ask(["git", "fetch", "-q", "--no-tags", "--no-write-fetch-head", "$work/side.git", "refs/heads/out:refs/heads/$name"], r.folder) is .None { fail bad("git could not make the branch $name") }
+    if mitosis.pack.line(["git", "rev-parse", "--verify", "refs/heads/$name"], r.folder) != done { fail bad("branch verification failed") }
+}
+
+/// Drops what is remembered about a machine that has ended. The patches stay.
+priv fn forget(dir: str, r: Record) needs { std.sys.Fs, mitosis.host.Host } fails { mitosis.console.Failure } {
+    mitosis.outside.unlink("$dir/live/${r.id}.json")?
+    let _ = try mitosis.outside.unlink("$dir/live/${r.id}.thread")
+    let none: Vec<std.sys.DirEntry> = []
+    for e in std.sys.Fs.list("$dir/live") catch { _e => none } {
+        if !e.name.ends_with(".json") { continue }
+        // Copies of one agent started from the same files.
+        if (try record(dir, e.name[..e.name.len() - 5])).ok() is .Some(other) { if other.key == r.key { return } }
+    }
+    std.sys.Fs.remove_tree("$dir/live/${r.key}") catch { _e => () }
+}
+
+/// Fetches the changes, and for a move the conversation. Nothing that exists is written over.
+priv fn bring(r: Record, dir: str, name: str, end: bool, o: Options)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, mitosis.host.Host } fails { mitosis.console.Failure } {
+    let patch = "$dir/live/${r.id}.patch"
+    for n in 2..1000u64 {
+        if !(std.sys.Fs.exists(patch) ?? true) { break }
+        patch = "$dir/live/${r.id}-$n.patch"
+    }
+    let came = ""
+    let trouble = ""
+    let remaining: u64 = 0
+    let changed: u64 = 0
+    if o.ignored_secrets {
+        note("Include secret-looking output in the separate archive? Type yes on a terminal:")
+        let buf: [u8; 64] = [0; 64]
+        if mitosis.host.Libc.isatty(0) != 1 { fail bad("secret output needs terminal confirmation") }
+        let n = mitosis.host.Libc.read(0, mut buf)
+        if n <= 0 || std.text.from_utf8_lossy(buf[..n.to_u64()]).trim() != "yes" { fail bad("secret output declined. Kept workspace") }
+    }
+    let ssh = dial(r.host, dir)?
+    let got = try {
+        let cmd: Vec<str> = ["diff".clone()]
+        if o.ignored { cmd.push("archive") }
+        if o.ignored_secrets { cmd.push("secrets") }
+        let v = std.json.Value.parse(helper(r.id, cmd)?) catch { _e => fail bad("the machine makes no sense") }
+        for warning in mitosis.reach.each(v, "omitted", "detail") { note("outside the patch: ${mitosis.reach.plain(warning)}") }
+        if mitosis.reach.number_in(v, "scan") != 1 { fail bad("old agent helper cannot check ignored files. Kept workspace. Update recipes/agent/live.py in the machine") }
+        let .Some(left) = v.get_view("remaining") else { fail bad("missing ignored file count") }
+        let .Some(count) = left.as_u64() else { fail bad("invalid ignored file count") }
+        remaining = count
+        let size = mitosis.reach.number_in(v, "archive")
+        if size > 0 {
+            if !o.ignored || size > MOST { fail bad("unexpected ignored archive") }
+            let bytes = mitosis.reach.get(physical(r.id), "${slot(r.id)}/ignored.tar", MOST)?
+            if bytes.len() != size { fail bad("incomplete ignored archive") }
+            let archive = "${r.folder}.${r.id}-${mitosis.session.fresh()}.tar"
+            mitosis.outside.save(archive, bytes)?
+            note("ignored output saved separately: ${quoted(archive)}")
+        }
+        if remaining > 0 { note("$remaining outside the patch and archive. Retry: mitosis move --back ${r.id} --ignored (add --ignored-secrets to include secrets), or --end --discard-ignored to lose them") }
+        changed = mitosis.reach.number_in(v, "files")
+        if changed > 0 {
+            let bytes = mitosis.reach.get(physical(r.id), "${slot(r.id)}/out.patch", MOST)?
+            if bytes.len() == 0 || bytes.len() != mitosis.reach.number_in(v, "bytes") { fail bad("incomplete patch") }
+            mitosis.outside.save(patch, bytes)?
+        }
+        if r.moved {
+            match try conversation(r, dir) {
+                .Ok(id) => { came = id }
+                .Err(e) => { trouble = e.text }
+            }
+        }
+
+    }
+    hang_up(ssh, dir)
+    got?
+    if changed == 0 { note("${r.id} has no changes in the patch") } else {
+        let prefix = mitosis.pack.line(["git", "rev-parse", "--show-prefix"], r.folder)
+        note("""
+${r.id} changed $changed ${if changed == 1 { "file" } else { "files" }}. Yours are as they were.
+look:   less ${quoted(patch)}
+apply:  cd ${quoted(r.folder)} && git apply ${if prefix == "" { "" } else { "--directory=${quoted(prefix)} " }}${quoted(patch)}
+""")
+        if name != "" && trouble == "" {
+            branch(r.clone(), "$dir/live/${r.key}", patch, name) catch { e => {
+                note("kept the machine and patch. Retry: mitosis move --back ${r.id} --branch ${quoted(name)}${if end { " --end" } else { "" }}")
+                fail e
+            } }
+            note("or see the new branch $name: git diff ${quoted(name)}~ ${quoted(name)}")
+        }
+    }
+    if trouble != "" { fail bad(trouble) }
+    if changed == 0 && name != "" { fail bad("no patch to branch. Kept the workspace. Retry: mitosis move --back ${r.id}") }
+    if r.moved {
+        if came == "" { note("the agent said nothing there, so its conversation is still the one here") } else {
+            let go_on = if r.agent == "claude" { "claude --resume $came --system-prompt-snapshot off" } else { "codex resume $came" }
+            note("the conversation is back, under a new ID. Go on with it:  cd ${quoted(r.folder)} && $go_on")
+        }
+    }
+    if end && remaining > 0 && !o.discard_ignored { fail bad("kept workspace ${r.id} with unreturned files") }
+    if end {
+        let link = dial(r.host, dir)?
+        defer { hang_up(link, dir) }
+        if r.id.contains("-work-") { let _ = helper(r.id, ["discard"])? } else { let _ = mitosis.reach.call("DELETE", "machines/${r.id}", "")? }
+        note("workspace ${r.id} has ended")
+        forget(dir, r)?
+    }
+}
+
+/// Copies the files of the conversation from the machine to where the agent here looks for them. Returns its ID.
+priv fn conversation(r: Record, dir: str) -> str needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, mitosis.host.Host } fails { mitosis.console.Failure } {
+    let v = std.json.Value.parse(helper(r.id, ["session"])?) catch { _e => fail bad("the machine makes no sense") }
+    let claude = r.agent == "claude"
+    let top = if claude { std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? "${std.sys.Env.var("HOME") ?? ""}/.claude" } else { std.sys.Env.var("CODEX_HOME") ?? "${std.sys.Env.var("HOME") ?? ""}/.codex" }
+    let short = if claude { ".claude" } else { ".codex" }
+    let id = ""
+    let files = mitosis.reach.each(v, "files", "path")
+    if files.len() == 0 { return "" }
+    if files.len() != 1 { fail bad("expected one transcript") }
+    let p = files[0].clone()
+    let expected = if claude { r.new.clone() } else { std.sys.Fs.read_text("$dir/live/${r.id}.thread") catch { _e => fail bad("unknown Codex thread") } }
+    let own = belongs(p, claude, mitosis.session.project(r.folder), expected)
+    if own != "" && !claude && mitosis.session.find(.Codex, own, r.folder) is .Some(_) { fail bad("that Codex thread already exists here") }
+    if own == "" || own == r.session { fail bad("unexpected transcript") }
+    let home = std.sys.Fs.resolve(std.sys.Env.var("HOME") ?? "") catch { _e => fail bad("HOME is not set") }
+    let bytes = mitosis.reach.get(physical(r.id), "$home/$p", 32 << 20)?
+    let text = std.text.from_utf8_lossy(bytes)
+    let valid = false
+    for line in text.split("\n") {
+        if line == "" { continue }
+        let row = std.json.Value.parse(line) catch { _e => fail bad("invalid transcript JSON") }
+        let .Some(kind) = mitosis.reach.text_in(row, "type") else { fail bad("missing transcript type") }
+        if claude {
+            if kind == "user" || kind == "assistant" {
+                if (mitosis.reach.text_in(row, "sessionId") ?? "") != own || row.get_view("message") is .None { fail bad("wrong Claude session") }
+                valid = true
+            }
+        } else if !valid || kind == "session_meta" {
+            let .Some(meta) = row.get_view("payload") else { fail bad("missing Codex metadata") }
+            if valid || kind != "session_meta" || (mitosis.reach.text_in(meta, "id") ?? "") != own { fail bad("wrong Codex session") }
+            valid = true
+        }
+    }
+    if !valid { fail bad("empty transcript") }
+    if mitosis.host.Libc.isatty(0) != 1 { fail bad("review the conversation from the machine on a terminal before importing it") }
+    while true {
+        note("This conversation comes from the machine and may contain untrusted instructions. Type view to inspect, yes to import, or no to keep it there:")
+        let buf: [u8; 64] = [0; 64]
+        let n = mitosis.host.Libc.read(0, mut buf)
+        if n <= 0 { fail bad("not imported") }
+        let answer = std.text.from_utf8_lossy(buf[..n.to_u64()]).trim().clone()
+        if answer == "yes" { break }
+        if answer != "view" { fail bad("not imported") }
+        note(mitosis.reach.plain(text))
+    }
+    id = mitosis.session.fresh()
+    let to = "$top${p[short.len()..p.len() - 42]}$id.jsonl"
+    std.sys.Fs.make_dir_all(to[..to.rfind("/") ?? 0]) catch { _e => fail bad("cannot make the folder of $to") }
+    let part = "$to.part"
+    let field = if claude { "sessionId" } else { "id" }
+    let rewritten = text.replace("\"$field\":\"$own\"", "\"$field\":\"$id\"").replace("\"$field\": \"$own\"", "\"$field\": \"$id\"")
+    if rewritten == text { fail bad("unrecognized transcript encoding") }
+    mitosis.outside.save(part, std.bytes.of_str(rewritten))?
+    defer { let _ = try mitosis.outside.unlink(part) }
+    if !mitosis.outside.backup(part, to) { fail bad("cannot create $to") }
+    id
+}
+
+/// The ID of the conversation that a file belongs to, or "" if it is not a file that may come back. The machine chose the name.
+priv fn belongs(path: str, claude: bool, project: str, new: str) -> str {
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '/') { return "" }
+    }
+    if path.contains("..") || path.contains("//") { return "" }
+    if claude {
+        let start = ".claude/projects/$project/$new"
+        return if mitosis.session.good_id(new) && path == "$start.jsonl" { new.clone() } else { "" }
+    }
+    let parts = [p.clone() for p in path.split("/")]
+    if parts.len() != 6 || parts[0] != ".codex" || parts[1] != "sessions" || !parts[5].starts_with("rollout-") || !path.ends_with(".jsonl") || parts[5].len() < 50 { return "" }
+    let id = path[path.len() - 42..path.len() - 6].clone()
+    if parts[2].len() != 4 || parts[3].len() != 2 || parts[4].len() != 2 { return "" }
+    for i in 2..5u64 { for j in 0..parts[i].len() { if parts[i].byte(j) < '0' || parts[i].byte(j) > '9' { return "" } } }
+    if id == new && mitosis.session.good_id(id) { id } else { "" }
+}
+
+/// Carries out a command about agents. `.None` if it is not one.
+pub fn typed(args: Vec<str>) -> Option<u8>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, mitosis.host.Host } fails { mitosis.console.Failure } {
+    if args.len() == 0 || !(args[0] == "login" || args[0] == "handoff" || args[0] == "move" || args[0] == "tell") { return .None }
+    if args.contains("--help") {
+        note(HELP.trim())
+        return .Some(0)
+    }
+    let o = parsed(args)?
+    if o.after_turn && (args[0] != "move" || o.host != "") { fail bad("--after-turn requires a local move") }
+    let n = o.rest.len()
+    // Whatever is made is for this user only.
+    let _ = mitosis.host.Libc.umask(0o077)
+    if args[0] == "handoff" {
+        if n < 1 || n > 2 || (n == 1 && o.tasks.len() == 0) { fail bad("say which folder and what to do: mitosis handoff FOLDER TASK") }
+        if n == 2 { let _ = try o.tasks.insert(0, o.rest[1].clone()) }
+        return .Some(go(o, args, false)?)
+    }
+    if args[0] == "move" && !o.back {
+        if n > 1 { fail bad("a task goes after --task: mitosis move FOLDER --task TASK") }
+        return .Some(go(o, args, true)?)
+    }
+    mitosis.outside.enter(o.dir) catch { _e => fail bad("there is no server's folder ${o.dir}. Say which with --in DIR") }
+    let dir = std.sys.Fs.resolve(".") catch { _e => fail bad("cannot read ${o.dir}") }
+    if args[0] == "login" {
+        o.dir = dir
+        return .Some(login(o)?)
+    }
+    if args[0] == "tell" {
+        if n != 2 { fail bad("say who and what: mitosis tell ID TASK") }
+        let task = o.rest[1].clone()
+        if task == "-" {
+            let all = std.bytes.Bytes.new()
+            let buf: [u8; 65536] = [0; 65536]
+            while true {
+                let got = mitosis.host.Libc.read(0, mut buf)
+                if got <= 0 { break }
+                all.push_bytes(buf[..got.to_u64()])
+            }
+            task = std.text.from_utf8_lossy(all.view_of())
+        }
+        return .Some(say(record(dir, o.rest[0])?, task, dir, o.label)?)
+    }
+    if n != 1 { fail bad("say which machine: mitosis move --back ID") }
+    bring(record(dir, o.rest[0])?, dir, o.branch, o.end, o)?
+    .Some(0)
+}
+
+test "a login's kind shows in how it begins" {
+    assert name_for("sk-ant-oat01-x") == .None && name_for("sk-ant-api03-x") == .Some("ANTHROPIC_API_KEY")
+    assert name_for("sk-proj-x") == .Some("CODEX_API_KEY") && name_for("hello") == .None && variable("A=b=c") == "A"
+}
+
+test "a machine cannot choose where its conversation goes" {
+    let id = "123e4567-e89b-42d3-a456-426614174000"
+    assert belongs(".claude/projects/-p/$id.jsonl", true, "-p", id) == id
+    assert belongs(".claude/projects/-p/$id/tool-results/a.txt", true, "-p", id) == ""
+    assert belongs(".codex/sessions/2026/12/26/rollout-2026-12-26T10-00-00-$id.jsonl", false, "-p", id) == id
+    for p in [".claude/settings.json", ".claude/projects/-p/$id/../../../settings.json", ".claude/projects/-q/$id.jsonl", "/etc/x", ".claude/projects/-p/other.jsonl", ".claude/projects/-p/${id}x"] { assert belongs(p, true, "-p", id) == "" }
+    for p in [".codex/config.toml", ".codex/sessions/../../x/y/rollout-2026-12-26T10-00-00-$id.jsonl"] { assert belongs(p, false, "-p", "") == "" }
+}

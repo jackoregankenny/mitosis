@@ -1,0 +1,16 @@
+/.toolchain/
+/out/
+/guest/dl/
+/machines/
+__pycache__/
+*.pyc
+.DS_Store
+.venv/
+node_modules/
+/tests/gate/official/
+/tests/gate/prepared.sha256
+/tests/gate/report.*
+/tests/gate/kernel
+/tests/gate/firectl
+/tests/gate/sdk
+/tests/gate/vs

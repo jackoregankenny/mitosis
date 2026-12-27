@@ -1,0 +1,1721 @@
+/// Firecracker's API, version 1.19, for one Mitosis machine: `mitosis firecracker --api-sock PATH`.
+///
+/// Paths, bodies, answers and the order in which things may be asked are those of Firecracker's OpenAPI file and of its
+/// server. Whatever Mitosis cannot do is refused with a reason, also when Firecracker would accept it.
+namespace mitosis.firecracker
+
+/// The version of the API. Clients compare it.
+priv const VERSION: str = "1.19.0"
+priv const DEFAULT_ARGS: str = "reboot=k panic=1 nomodule 8250.nr_uarts=0 i8042.noaux i8042.nomux i8042.dumbkbd swiotlb=noforce"
+/// Longest command line that an ARM kernel reads.
+priv const LONGEST_ARGS: u64 = 2048
+priv const MB: u64 = 0x10_0000
+/// The built-in network name on Linux. It stands for the network inside Mitosis: see `mitosis.net`.
+priv const NETWORK: str = "mitosis"
+priv const GUEST_MAC: str = "02:4d:49:54:4f:15"
+priv const CLIENTS: u64 = 64
+priv const METRICS_MS: u64 = 60_000
+priv const NAME_LISTENER: u64 = 1 << 62
+
+const BAD_CONFIGURATION: u8 = 152
+const BAD_ARGUMENTS: u8 = 153
+
+const BEFORE: str = "The requested operation is not supported before starting the microVM."
+const AFTER: str = "The requested operation is not supported after starting the microVM."
+
+/// Why a request is refused.
+struct Fault { text: str }
+
+fn fault(text: str) -> Fault { Fault { text: text.clone() } }
+
+/// Something that Firecracker can do and Mitosis cannot.
+fn cannot(why: str) -> Fault { Fault { text: "The requested operation is not supported: $why" } }
+
+/// The last error of the system, in the words that Firecracker's clients know.
+priv fn trouble() -> str needs { mitosis.host.Os } {
+    let code = mitosis.host.Os.errno()
+    let name = match code {
+        1 => "Operation not permitted"
+        2 => "No such file or directory"
+        13 => "Permission denied"
+        17 => "File exists"
+        20 => "Not a directory"
+        21 => "Is a directory"
+        28 => "No space left on device"
+        30 => "Read-only file system"
+        _ => if code == 48 || code == 98 { "Address already in use" } else { "Input/output error" }
+    }
+    "$name (os error $code)"
+}
+
+// Reading JSON.
+
+fn unreadable(why: str) -> Fault { Fault { text: "An error occurred when deserializing the json body of a request: $why." } }
+
+/// One JSON object, of which every field is known.
+struct Given { value: std.json.Value }
+
+priv fn choices(names: [str]) -> str {
+    let quoted: Vec<str> = []
+    for n in names { quoted.push("`$n`") }
+    if names.len() == 1 { quoted[0].clone() } else { "one of ${std.text.join(quoted, ", ")}" }
+}
+
+fn given(v: std.json.Value, known: [str], strict: bool) -> Given fails { Fault } {
+    match v {
+        .Object { keys, .. } => if strict {
+            for i in 0..keys.len() {
+                let found = false
+                for k in known { if k == keys[i] { found = true } }
+                if !found { fail unreadable("unknown field `${keys[i]}`, expected ${choices(known)}") }
+            }
+        }
+        _ => fail unreadable("invalid type: expected a JSON object")
+    }
+    Given { value: v.clone() }
+}
+
+fn parse(body: [u8]) -> std.json.Value fails { Fault } {
+    std.json.Value.parse_bytes(body) catch { e => fail unreadable(std.json.Bad.format_in(e, body)) }
+}
+
+/// A field that is there and not null.
+fn Given.get(g: Given, key: str) -> Option<std.json.Value> {
+    let .Some(v) = g.value.get_view(key) else { return .None }
+    if v.is_null() { .None } else { .Some(v.to_owned()) }
+}
+
+fn Given.text(g: Given, key: str) -> Option<str> fails { Fault } {
+    let .Some(v) = g.get(key) else { return .None }
+    let .Some(s) = v.as_str() else { fail unreadable("invalid type for `$key`: expected a string") }
+    .Some(s)
+}
+
+fn Given.need(g: Given, key: str) -> str fails { Fault } {
+    let .Some(s) = g.text(key)? else { fail unreadable("missing field `$key`") }
+    s
+}
+
+fn Given.flag(g: Given, key: str) -> Option<bool> fails { Fault } {
+    let .Some(v) = g.get(key) else { return .None }
+    let .Some(b) = v.as_bool() else { fail unreadable("invalid type for `$key`: expected a boolean") }
+    .Some(b)
+}
+
+fn Given.number(g: Given, key: str, most: u64) -> Option<u64> fails { Fault } {
+    let .Some(v) = g.get(key) else { return .None }
+    let .Some(n) = v.as_u64() else { fail unreadable("invalid type for `$key`: expected a non-negative integer") }
+    if n > most { fail unreadable("invalid value: integer `$n`, expected at most $most for `$key`") }
+    .Some(n)
+}
+
+/// One of a few words. The first is the default.
+fn Given.word(g: Given, key: str, words: [str]) -> str fails { Fault } {
+    let .Some(s) = g.text(key)? else { return words[0].clone() }
+    for w in words { if w == s { return s } }
+    fail unreadable("unknown variant `$s`, expected ${choices(words)}")
+}
+
+fn Given.list(g: Given, key: str) -> Vec<std.json.Value> fails { Fault } {
+    let out: Vec<std.json.Value> = []
+    let .Some(v) = g.get(key) else { return out }
+    if !v.is_array() { fail unreadable("invalid type for `$key`: expected a list") }
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(x.to_owned()) } }
+    out
+}
+
+/// Refuses these fields if they ask for anything.
+fn Given.without(g: Given, keys: [str], what: str) fails { Fault } {
+    for k in keys { if g.get(k) is .Some(_) { fail cannot("Mitosis has no `$k` for $what.") } }
+}
+
+// What a client has set.
+
+@derive(std.Json)
+struct Topology {
+    pub physical_block_exp: u64 = 0
+    pub alignment_offset: u64 = 0
+    pub min_io_size: u64 = 0
+    pub opt_io_size: u64 = 128
+}
+
+@derive(std.Json)
+struct Drive {
+    pub discard: bool = false
+    pub num_queues: Option<u64> = .None
+    pub socket: Option<str> = .None
+    pub blk_size: u64 = 512
+    pub topology: Topology = Topology {}
+    pub rate_limiter: Option<mitosis.limits.Config> = .None
+    pub drive_id: str
+    pub partuuid: Option<str>
+    pub is_root_device: bool
+    pub cache_type: str
+    pub is_read_only: bool
+    pub path_on_host: str
+    pub io_engine: str
+}
+
+@derive(std.Json)
+struct Card {
+    pub automatic: bool = false
+    pub rx_rate_limiter: Option<mitosis.limits.Config> = .None
+    pub tx_rate_limiter: Option<mitosis.limits.Config> = .None
+    pub iface_id: str
+    pub host_dev_name: str
+    pub guest_mac: str
+}
+
+@derive(std.Json)
+struct Socket { pub guest_cid: u32, pub uds_path: str }
+
+@derive(std.Json)
+struct Source {
+    pub kernel_image_path: str = ""
+    pub initrd_path: Option<str> = .None
+    pub boot_args: Option<str> = .None
+}
+
+@derive(std.Json)
+struct Size {
+    pub vcpu_count: u64 = 1
+    pub mem_size_mib: u64 = 128
+    pub smt: bool = false
+    pub track_dirty_pages: bool = false
+    pub huge_pages: str = "None"
+    pub pcie_hotplug_ports: u64 = 0
+}
+
+/// The part of a snapshot's state file that is not the machine's own.
+@derive(std.Json)
+struct Record { pub balloon: Option<BalloonConfig> = .None, pub smt: bool = false, pub huge: bool = false, pub transparent: bool = false, pub template: str = "None", pub custom_cpu: str = "null", pub entropy: Option<Entropy>, pub mmds: Option<MetadataConfig>, pub mem_size_mib: u64, pub drives: Vec<Drive>, pub cards: Vec<Card>, pub vsock: Vec<Socket> }
+
+@derive(Copy, std.Eq)
+enum State { NotStarted, Running, Paused }
+
+/// Where log lines go, and which.
+struct Log { module: str = "", fd: i32 = -1, level: u32 = 3, show_level: bool = false, show_origin: bool = false }
+
+struct Metrics { startup: u64 = 0, cpu: u64 = 0, fd: i32 = -1, with_id: bool = false, properties: str = "", counts: Map<str, u64>, times: Map<str, u64> }
+
+struct Client { name: u64, fd: i32, got: std.bytes.Bytes, held: Option<mitosis.microhttp.Request> = .None }
+
+/// The API's sockets. `left` has events that wait until the processors have stopped.
+struct Desk { kq: i32, listener: i32, limit: u64, counter: u64 = 0, clients: Vec<Client> = [], left: Vec<mitosis.host.Event> = [] }
+
+/// What the thread that answers plain requests has while the machine runs.
+struct Office { vm: Vm, desk: Desk }
+
+struct Vm {
+    x86: bool = false
+    taps: Vec<i32> = []
+    allow_internal: bool = false
+    entropy: Option<Entropy> = .None
+    mmds: Option<MetadataConfig> = .None
+    metadata: str = ""
+    metadata_limit: u64 = 51200
+    template: str = "None"
+    custom_cpu: str = "null"
+    profile: mitosis.templates.Profile = mitosis.templates.Profile {}
+    balloon: Option<BalloonConfig> = .None
+    next_stats: u64 = 0
+    id: str
+    state: State = .NotStarted
+    shadow: u64 = 0
+    size: Size = Size {}
+    source: Source = Source {}
+    /// The open kernel and initrd, or -1.
+    kernel: i32 = -1
+    initrd: i32 = -1
+    /// The root drive first. `files` are their descriptors.
+    drives: Vec<Drive> = []
+    files: Vec<i32> = []
+    cards: Vec<Card> = []
+    sockets: Vec<Socket> = []
+    /// Listens as soon as it is configured, and moves into the machine when that starts.
+    vsocks: Vec<mitosis.vsock.Vsock> = []
+    /// Something was set that a snapshot would bring along itself.
+    configured: bool = false
+    /// None or one.
+    machines: Vec<mitosis.machine.Machine> = []
+    serial: i32 = -1
+    serial_bucket: Option<mitosis.limits.Bucket> = .None
+    log: Log = Log {}
+    metrics: Metrics
+    /// The process has to end after the current answer.
+    fatal: bool = false
+    /// The current request used something deprecated.
+    old: bool = false
+    /// Of the terminal, to be restored.
+    terminal: Option<[u64; 16]> = .None
+}
+
+fn blank(id: str) -> Vm { Vm { id: id.clone(), metrics: Metrics { counts: Map.new(), times: Map.new() } } }
+
+// Logger and metrics.
+
+priv fn pad(n: u64, width: u64) -> str {
+    let s = "$n"
+    while s.len() < width { s = "0$s" }
+    s
+}
+
+/// Nanoseconds since 1970, as a date in UTC.
+pub fn date(seconds: u64, nanos: u64) -> str {
+    // Days are counted from 1 March of the year 0, so that leap days come last.
+    let days = seconds / 86400 + 719468
+    let era = days / 146097
+    let day = days % 146097
+    let year = (day - day / 1460 + day / 36524 - day / 146096) / 365
+    let left = day - (365 * year + year / 4 - year / 100)
+    let m = (5 * left + 2) / 153
+    let month = if m < 10 { m + 3 } else { m - 9 }
+    let s = seconds % 86400
+    "${pad(year + era * 400 + (if month <= 2 { 1 } else { 0 }), 4)}-${pad(month, 2)}-${pad(left - (153 * m + 2) / 5 + 1, 2)}T${pad(s / 3600, 2)}:${pad(s / 60 % 60, 2)}:${pad(s % 60, 2)}.${pad(nanos, 9)}"
+}
+
+priv const LEVELS: [str; 6] = ["OFF", "ERROR", "WARN", "INFO", "DEBUG", "TRACE"]
+
+priv fn Vm.say(mut vm: Vm, source_line: u64, level: u32, text: str) needs { mitosis.host.Host } {
+    if vm.log.fd < 0 || level > vm.log.level || !"firecracker::api_server".starts_with(vm.log.module) { return }
+    let now: [u64; 2] = [0, 0]
+    let _ = mitosis.host.Libc.clock(0, mut now)
+    let shown = if vm.log.show_level { ":${LEVELS[level.to_u64()]}" } else { "" }
+    let origin = if vm.log.show_origin { ":src/firecracker.blood:$source_line" } else { "" }
+    let line = std.bytes.of_str("${date(now[0], now[1])} [${vm.id}:main$shown$origin] $text\n")
+    if mitosis.host.Libc.write(vm.log.fd, line) != line.len().to_i64() { vm.count("logger.missed_log_count") }
+}
+
+/// Opens a file or named pipe to write to, without waiting for someone to read from the pipe.
+priv fn open_output(path: str) -> i32 needs { mitosis.host.Host } {
+    let n = mitosis.host.Os.numbers()
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { _e => return -1 }
+        mitosis.host.Libc.create(name, 2 | n.create | n.append | n.nonblock, 0o600)
+    }
+}
+
+/// Opens a file, or gives -1. `mitosis.outside.open` does not tell why it could not.
+priv fn open_file(path: str, write: bool) -> i32 needs { mitosis.host.Host } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { _e => return -1 }
+        mitosis.host.Libc.create(name, if write { 2 } else { 0 }, 0)
+    }
+}
+
+priv fn Vm.count(mut vm: Vm, what: str) {
+    let n = vm.metrics.counts.lookup(what) ?? 0
+    vm.metrics.counts.insert(what.clone(), n + 1)
+}
+
+/// Counters cover the last interval. Latencies retain the most recent measurement.
+priv fn Vm.metrics_line(mut vm: Vm) -> str needs { mitosis.host.Host } {
+    let now: [u64; 2] = [0, 0]
+    let _ = mitosis.host.Libc.clock(0, mut now)
+    let out = "{\"utc_timestamp_ms\":${now[0] * 1000 + now[1] / 1_000_000}"
+    if vm.metrics.with_id { out.push(",\"id\":${std.json.encode(vm.id)}") }
+    if vm.metrics.properties != "" { out.push(",\"properties\":${vm.metrics.properties}") }
+    out.push(",${vm.metric_groups()}}\n")
+    out
+}
+
+priv fn Vm.flush_metrics(mut vm: Vm) -> bool needs { mitosis.host.Host } {
+    if vm.metrics.fd < 0 { return true }
+    let line = std.bytes.of_str(vm.metrics_line())
+    if mitosis.host.Libc.write(vm.metrics.fd, line) != line.len().to_i64() { vm.count("logger.metrics_fails"); return false }
+    for m in mut vm.machines { m.enable_metrics(true) }
+    vm.metrics.counts = Map.new()
+    true
+}
+
+priv fn Vm.set_logger(mut vm: Vm, g: Given) needs { mitosis.host.Host } fails { Fault } {
+    let level = g.text("level")?
+    let number: u32 = 3
+    if level is .Some(l) {
+        number = match std.text.ascii_lower_str(l) {
+            "off" => 0
+            "error" => 1
+            "warn" | "warning" => 2
+            "info" => 3
+            "debug" => 4
+            "trace" => 5
+            _ => fail unreadable("unknown variant `$l`, expected one of `Off`, `Trace`, `Debug`, `Info`, `Warn`, `Error`")
+        }
+    }
+    let show_level = g.flag("show_level")?
+    let show_origin = g.flag("show_log_origin")?
+    let path = g.text("log_path")?
+    let module = g.text("module")?
+    if vm.state != .NotStarted { fail fault(AFTER) }
+    if path is .Some(p) {
+        let fd = open_output(p)
+        if fd < 0 { fail fault("Logger error: Failed to open target file: ${trouble()}") }
+        if vm.log.fd > 2 { let _ = mitosis.host.Libc.close(vm.log.fd) }
+        vm.log.fd = fd
+    } else if vm.log.fd < 0 { vm.log.fd = 1 }
+    if module is .Some(filter) { vm.log.module = filter.clone() }
+    vm.log.level = number
+    if show_level is .Some(b) { vm.log.show_level = b }
+    if show_origin is .Some(b) { vm.log.show_origin = b }
+    vm.say(360u64, 3, "Mitosis compatible with Firecracker v$VERSION")
+}
+
+priv fn Vm.set_metrics(mut vm: Vm, g: Given) needs { mitosis.host.Host } fails { Fault } {
+    let path = g.need("metrics_path")?
+    let with_id = g.flag("emit_id")? ?? false
+    let properties = ""
+    if g.get("properties") is .Some(p) {
+        match p {
+            .Object { values, .. } => for i in 0..values.len() { if !values[i].is_str() { fail unreadable("invalid type in `properties`: expected a string") } }
+            _ => fail unreadable("invalid type for `properties`: expected a map")
+        }
+        properties = p.encode()
+    }
+    if vm.state != .NotStarted { fail fault(AFTER) }
+    let prefix = "Metrics error: Cannot initialize the metrics system due to bad user input:"
+    if vm.metrics.fd >= 0 { fail fault("$prefix Reinitialization of metrics not allowed.") }
+    let fd = open_output(path)
+    if fd < 0 { fail fault("$prefix ${trouble()}") }
+    vm.metrics.fd = fd
+    vm.metrics.with_id = with_id
+    vm.metrics.properties = properties
+}
+
+priv fn numeric(s: str) -> u64 fails { Fault } {
+    let v = s.replace("_","")
+    if v.starts_with("0x") { return std.num.parse_u64_radix(v[2..],16) catch { _e => fail unreadable("invalid register address") } }
+    if v.starts_with("0b") { return std.num.parse_u64_radix(v[2..],2) catch { _e => fail unreadable("invalid register address") } }
+    std.num.parse_u64(v) catch { _e => fail unreadable("invalid register address") }
+}
+
+priv fn bits(s: str, width: u64) -> mitosis.templates.Bits fails { Fault } {
+    let .Some(b) = mitosis.templates.bitmap(s.replace("_",""),width) else { fail unreadable("invalid CPU register bitmap") }
+    b
+}
+
+priv fn custom(v: std.json.Value, x86: bool) -> mitosis.templates.Profile fails { Fault } {
+    let g = if x86 { given(v,["kvm_capabilities","cpuid_modifiers","msr_modifiers"],true)? } else { given(v,["kvm_capabilities","vcpu_features","reg_modifiers"],true)? }
+    let p = mitosis.templates.Profile {}
+    for cap in g.list("kvm_capabilities")? {
+        let .Some(s) = cap.as_str() else { fail unreadable("invalid KVM capability") }
+        let remove = s.starts_with("!")
+        let id = numeric(if remove { s[1..].clone() } else { s.clone() })?
+        if id > 0xffff_ffff { fail unreadable("invalid KVM capability") }
+        p.caps.push(if remove { id | (1 << 32) } else { id })
+    }
+    for f in g.list("vcpu_features")? {
+        let item = given(f,["index","bitmap"],true)?
+        let .Some(i) = item.number("index",6)? else { fail unreadable("missing feature index") }
+        p.features.push(mitosis.templates.Register { addr: i, bits: bits(item.need("bitmap")?,32)? })
+    }
+    for reg in g.list(if x86 { "msr_modifiers" } else { "reg_modifiers" })? {
+        let item = given(reg,["addr","bitmap"],true)?
+        let addr = numeric(item.need("addr")?)?
+        let width: u64 = if x86 { 64 } else { 8 << ((addr >> 52) & 15) }
+        if width > 128 || (x86 && addr > 0xffff_ffff) { fail unreadable("unsupported register size or address") }
+        let s = item.need("bitmap")?.replace("_","")
+        if width == 128 && s.len() > 66 {
+            let at = s.len()-64
+            p.regs.push(mitosis.templates.Register { addr, bits: bits("0b${s[at..]}",64)?, high: bits(s[..at],64)? })
+        } else { p.regs.push(mitosis.templates.Register { addr, bits: bits(s,width)? }) }
+    }
+    for entry in g.list("cpuid_modifiers")? {
+        let leaf = given(entry,["leaf","subleaf","flags","modifiers"],true)?
+        let id = numeric(leaf.need("leaf")?)?
+        let sub = numeric(leaf.need("subleaf")?)?
+        let flags = leaf.number("flags",0xffff_ffff)? ?? 0
+        for mod in leaf.list("modifiers")? {
+            let r = given(mod,["register","bitmap"],true)?
+            let slot: u64 = match r.need("register")? {
+                "eax" => 0
+                "ebx" => 1
+                "ecx" => 2
+                "edx" => 3
+                _ => fail unreadable("invalid CPUID register")
+            }
+            p.leaves.push(mitosis.templates.Leaf { leaf: id, sub, flags, slot, bits: bits(r.need("bitmap")?,32)? })
+        }
+    }
+    p
+}
+
+priv fn Vm.select_template(mut vm: Vm, name: str) fails { Fault } {
+    if name == "None" { vm.profile = mitosis.templates.Profile {} }
+    else if vm.x86 && ["C3", "T2", "T2S", "T2CL", "T2A"].to_vec().contains(name.clone()) { vm.profile = mitosis.templates.x86(name) }
+    else if !vm.x86 && name == "V1N1" { vm.profile = mitosis.templates.v1n1() }
+    else if vm.x86 { fail unreadable("unknown x86 CPU template $name") }
+    else { fail unreadable("unknown CPU template $name") }
+    vm.template = name.clone()
+    vm.custom_cpu = "null"
+}
+
+priv fn Vm.set_cpu(mut vm: Vm, v: std.json.Value) fails { Fault } {
+    if vm.state != .NotStarted { fail fault(AFTER) }
+    vm.profile = custom(v,vm.x86)?
+    vm.custom_cpu = v.encode()
+    vm.template = "None"
+    vm.configured = true
+}
+
+priv fn Vm.size_json(vm: Vm) -> str {
+    let s = std.json.encode(vm.size)
+    if vm.template == "None" { return s }
+    "${s[..s.len()-1]},\"cpu_template\":${std.json.encode(vm.template)}}"
+}
+
+// Before the start.
+
+priv fn Vm.set_size(mut vm: Vm, g: Given, all: bool) needs { mitosis.host.Cpu, mitosis.host.Host } fails { Fault } {
+    let cpus = g.number("vcpu_count", 65535)?
+    let mem = g.number("mem_size_mib", std.u64.MAX)?
+    let smt = g.flag("smt")?
+    let pages = g.word("huge_pages", ["None", "Transparent", "2M"])?
+    let template = g.text("cpu_template")?
+    let ports = g.number("pcie_hotplug_ports", 255)? ?? 0
+    let track = g.flag("track_dirty_pages")? ?? (!all && vm.size.track_dirty_pages)
+    if all && cpus.is_none() { fail unreadable("missing field `vcpu_count`") }
+    if all && mem.is_none() { fail unreadable("missing field `mem_size_mib`") }
+    if template.is_some() { vm.old = true }
+    if vm.state != .NotStarted { fail fault(AFTER) }
+    vm.configured = true
+    let x86 = mitosis.host.Cpu.kind() == mitosis.host.X86
+    let ht = smt ?? (!all && vm.size.smt)
+    if ht && !x86 { fail fault("Machine config error: Enabling simultaneous multithreading is not supported on aarch64.") }
+    let n = cpus ?? vm.size.vcpu_count
+    if n == 0 || (ht && n > 1 && n % 2 != 0) { fail fault("Machine config error: The number of vCPUs must be greater than 0 and must be 1 or an even number if SMT is enabled.") }
+    let m = mem ?? vm.size.mem_size_mib
+    if !all && g.get("huge_pages").is_none() { pages = vm.size.huge_pages.clone() }
+    if (pages == "2M" && m % 2 != 0) || m == 0 || m > 1_048_576 { fail fault("Machine config error: The memory size (MiB) is either 0, not a multiple of the configured page size, or exceeds the architectural maximum.") }
+    // boot_x86 already requests MADV_HUGEPAGE for the guest kernel and RAM.
+    if pages == "Transparent" && !x86 { fail cannot("Transparent huge pages are unsupported.") }
+    if pages == "2M" && mitosis.host.Os.numbers().sol_socket != 1 { fail cannot("2M huge pages require Linux.") }
+    if ports != 0 { fail cannot("Mitosis has no PCI, so `pcie_hotplug_ports` must be 0.") }
+
+    g.without(["mem_backend"], "a machine that boots")?
+    if vm.balloon is .Some(c) { if c.amount_mib > m { fail fault("Machine config error: The memory size (MiB) is smaller than the previously set balloon device target size.") } }
+    if template is .Some(name) { vm.select_template(name)? }
+    vm.size = Size { smt: ht, mem_size_mib: m, vcpu_count: n, track_dirty_pages: track }
+    vm.size.huge_pages = pages
+}
+
+priv fn Vm.set_source(mut vm: Vm, g: Given) needs { mitosis.host.Host } fails { Fault } {
+    let s = Source { kernel_image_path: g.need("kernel_image_path")?, initrd_path: g.text("initrd_path")?, boot_args: g.text("boot_args")? }
+    if vm.state != .NotStarted { fail fault(AFTER) }
+    vm.configured = true
+    let args = s.boot_args ?? ""
+    for c in std.bytes.of_str(args) {
+        if c < 32 || c > 126 { fail fault("Boot source error: The kernel command line is invalid: String contains a non-printable ASCII character.") }
+    }
+    if args.len() >= LONGEST_ARGS { fail fault("Boot source error: The kernel command line is invalid: Inserting string would make command line too long.") }
+    let kernel = open_file(s.kernel_image_path, false)
+    if kernel < 0 { fail fault("Boot source error: The kernel file cannot be opened: ${trouble()}") }
+    let initrd: i32 = -1
+    if s.initrd_path is .Some(p) {
+        initrd = open_file(p, false)
+        if initrd < 0 {
+            let why = trouble()
+            let _ = mitosis.host.Libc.close(kernel)
+            fail fault("Boot source error: The initrd file cannot be opened due to invalid path or invalid permissions. $why")
+        }
+    }
+    for fd in [vm.kernel, vm.initrd] { if fd >= 0 { let _ = mitosis.host.Libc.close(fd) } }
+    vm.kernel = kernel
+    vm.initrd = initrd
+    vm.source = s
+}
+
+/// An open drive, or why not.
+fn open_drive(d: Drive) -> i32 needs { mitosis.host.Host } fails { Fault } {
+    let prefix = "Unable to create the virtio block device: Virtio backend error: Error manipulating the backing file:"
+    let fd = open_file(d.path_on_host, !d.is_read_only)
+    if fd < 0 { fail fault("$prefix ${trouble()} ${d.path_on_host}") }
+    if mitosis.host.Libc.seek(fd, 0, 2) < 512 {
+        let _ = mitosis.host.Libc.close(fd)
+        fail fault("$prefix It holds less than one sector. ${d.path_on_host}")
+    }
+    fd
+}
+
+priv fn Vm.set_drive(mut vm: Vm, g: Given) needs { mitosis.host.Host } fails { Fault } {
+    let id = g.need("drive_id")?
+    let .Some(root) = g.flag("is_root_device")? else { fail unreadable("missing field `is_root_device`") }
+    let d = Drive {
+        drive_id: id.clone(), partuuid: g.text("partuuid")?, is_root_device: root, cache_type: g.word("cache_type", ["Unsafe", "Writeback"])?
+        is_read_only: g.flag("is_read_only")? ?? false, path_on_host: g.text("path_on_host")? ?? "", io_engine: g.word("io_engine", ["Sync", "Async"])?
+    }
+    let discard = g.flag("discard")? ?? false
+    d.num_queues = g.number("num_queues", 65535)?
+    let queues = d.num_queues ?? 1
+    let format = g.word("image_format", ["Raw", "Qcow2"])?
+    if vm.state != .NotStarted { fail cannot("Mitosis cannot plug drives into a running microVM.") }
+    vm.configured = true
+    g.without(["socket"], "vhost-user drives, which it does not have")?
+    d.rate_limiter = limiter(g, "rate_limiter")?
+    g.without(["dmb_size_mib"], "drives")?
+    if (g.number("blk_size", 0xffffffff)? ?? 512) != 512 { fail cannot("Only 512 byte blocks are supported.") }
+    if g.get("topology") is .Some(t) {
+        let fields = ["physical_block_exp", "alignment_offset", "min_io_size", "opt_io_size"]
+        let shape = given(t, fields, true)?
+        for k in fields {
+            let expected: u64 = if k == "opt_io_size" { 128 } else { 0 }
+            if (shape.number(k, 0xffffffff)? ?? expected) != expected { fail cannot("Custom drive topology is unavailable.") }
+        }
+    }
+    if d.io_engine != "Sync" { fail cannot("Mitosis has no asynchronous drives, so `io_engine` must be \"Sync\".") }
+    if discard { fail cannot("Mitosis has no `discard` for drives.") }
+    if queues != 1 { fail cannot("a Mitosis drive has one queue, so `num_queues` must be 1.") }
+    if format != "Raw" { fail cannot("Mitosis reads raw images only, so `image_format` must be \"Raw\".") }
+    if d.path_on_host == "" { fail fault("Drive config error: Unable to create the virtio block device: Invalid block config.") }
+    let at = vm.drives.len()
+    for i in 0..vm.drives.len() {
+        if vm.drives[i].drive_id == id { at = i } else if root && vm.drives[i].is_root_device { fail fault("Drive config error: A root block device already exists!") }
+    }
+    if at == vm.drives.len() && at >= mitosis.machine.DISKS { fail cannot("a Mitosis machine has ${mitosis.machine.DISKS} drives at most.") }
+    let fd = open_drive(d) catch { Fault { text } => fail fault("Drive config error: $text") }
+    if at < vm.drives.len() {
+        let _ = mitosis.host.Libc.close(vm.files[at])
+        vm.drives[at] = d
+        vm.files[at] = fd
+    } else {
+        vm.drives.push(d)
+        vm.files.push(fd)
+    }
+    if !root { return }
+    // The guest names them in this order, and expects the root drive to be the first.
+    while at > 0 {
+        let before = vm.drives[at - 1].clone()
+        vm.drives[at - 1] = vm.drives[at].clone()
+        vm.drives[at] = before
+        let file = vm.files[at - 1]
+        vm.files[at - 1] = vm.files[at]
+        vm.files[at] = file
+        at -= 1
+    }
+}
+
+priv fn linux_tap(name: str) -> i32 needs { mitosis.host.Host } fails { Fault } {
+    let fd = mitosis.host.Os.tap(name)
+    if fd < 0 { fail cannot("Linux TAP `$name` could not be opened.") }
+    fd
+}
+
+priv fn attach_card(name: str, allow: bool) -> i32 needs { mitosis.host.Host } fails { Fault } {
+    if name == NETWORK { return -1 }
+    if name.len() == 0 || name.len() > 15 { fail fault("Invalid host device name.") }
+    for i in 0..name.len() { if name.byte(i) == 0 { fail fault("Invalid host device name.") } }
+    if mitosis.host.Os.numbers().internet[0] != 16 { return linux_tap(name)? }
+    if !allow { fail cannot("macOS has no TAP device `$name`. Use --allow-internal-network only to permit internet access through Mitosis without TAP isolation.") }
+    -1
+}
+
+priv fn Vm.set_card(mut vm: Vm, g: Given) needs { mitosis.host.Host } fails { Fault } {
+    let id = g.need("iface_id")?
+    let supplied = g.text("guest_mac")?
+    let default_mac = GUEST_MAC
+    if supplied.is_none() {
+        for candidate in [GUEST_MAC, "02:4d:49:54:4f:16", "02:4d:49:54:4f:17", "02:4d:49:54:4f:18", "02:4d:49:54:4f:19", "02:4d:49:54:4f:1a", "02:4d:49:54:4f:1b", "02:4d:49:54:4f:1c"] {
+            let taken = false
+            for other in vm.cards { if other.iface_id != id && other.guest_mac == candidate { taken = true } }
+            if !taken { default_mac = candidate.clone(); break }
+        }
+    }
+    let c = Card { automatic: supplied.is_none(), iface_id: id, host_dev_name: g.need("host_dev_name")?, guest_mac: supplied ?? default_mac }
+    if vm.state != .NotStarted { fail cannot("Mitosis cannot plug network interfaces into a running microVM.") }
+    vm.configured = true
+    c.guest_mac = std.text.ascii_lower_str(c.guest_mac.clone())
+    if mac_bytes(c.guest_mac) is .None { fail unreadable("Invalid MAC address.") }
+    c.rx_rate_limiter = limiter(g, "rx_rate_limiter")?
+    c.tx_rate_limiter = limiter(g, "tx_rate_limiter")?
+    g.without(["mtu", "dmb_size_mib"], "network interfaces")?
+    let at = vm.cards.len()
+    for i in 0..vm.cards.len() {
+        if vm.cards[i].iface_id == c.iface_id { at = i }
+        else if vm.cards[i].guest_mac == c.guest_mac { fail fault("Network config error: The MAC address is already in use: ${c.guest_mac}") }
+    }
+    if at >= 8 { fail cannot("A machine supports at most eight interfaces.") }
+    if at < vm.cards.len() {
+        if vm.cards[at].host_dev_name != c.host_dev_name {
+            let fd = attach_card(c.host_dev_name, vm.allow_internal)?
+            if vm.taps[at] >= 0 { let _ = mitosis.host.Libc.close(vm.taps[at]) }
+            vm.taps[at] = fd
+        }
+        vm.cards[at] = c
+        return
+    }
+    vm.taps.push(attach_card(c.host_dev_name, vm.allow_internal)?)
+    vm.cards.push(c)
+}
+
+priv fn listen(s: Socket) -> mitosis.vsock.Vsock needs { mitosis.host.Host } fails { Fault } {
+    // The system has room for a path of 103 bytes, and the guest's connections add a port to it.
+    if s.uds_path == "" || (try s.uds_path.find("\0")).is_ok() { fail fault("invalid uds_path") }
+    if s.uds_path.len() > 89 { fail fault("Cannot create backend for vsock device: Error binding to the host-side Unix socket: path must be shorter than 90 bytes") }
+    let .Some(v) = mitosis.vsock.Vsock.new(s.guest_cid.to_u64(), s.uds_path) else {
+        fail fault("Cannot create backend for vsock device: Error binding to the host-side Unix socket: ${trouble()}")
+    }
+    v
+}
+
+priv fn Vm.set_vsock(mut vm: Vm, g: Given) needs { mitosis.host.Host } fails { Fault } {
+    let .Some(cid) = g.number("guest_cid", 0xffff_ffff)? else { fail unreadable("missing field `guest_cid`") }
+    let s = Socket { guest_cid: cid.to_u32(), uds_path: g.need("uds_path")? }
+    if g.text("vsock_id")?.is_some() { vm.old = true }
+    if vm.state != .NotStarted { fail fault(AFTER) }
+    vm.configured = true
+    g.without(["dmb_size_mib"], "a vsock")?
+    // The API's description says so, although Firecracker does not check.
+    if cid < 3 { fail fault("Vsock config error: The guest_cid must be at least 3.") }
+    let v = listen(s) catch { Fault { text } => fail fault("Vsock config error: $text") }
+    for old in vm.vsocks { old.close() }
+    vm.vsocks.clear()
+    vm.sockets.clear()
+    vm.vsocks.push(move v)
+    vm.sockets.push(s)
+}
+
+priv fn Vm.set_serial(mut vm: Vm, g: Given) needs { mitosis.host.Host } fails { Fault } {
+    let path = g.text("serial_out_path")?
+    let rate = bucket(g, "rate_limiter")?
+    if vm.state != .NotStarted { fail fault(AFTER) }
+    if vm.serial >= 0 { let _ = mitosis.host.Libc.close(vm.serial) }
+    vm.serial_bucket = rate
+    vm.serial = -1
+    if path is .Some(p) {
+        vm.serial = open_output(p)
+        if vm.serial < 0 { fail fault("Serial error: ${trouble()}") }
+    }
+}
+
+// Starting.
+
+/// What the kernel is told: the client's words, and what Firecracker adds to them. Additions go before "--", after which
+/// everything is for the guest's first program.
+fn command_line(source: Source, drives: [Drive], x86: bool) -> str {
+    let given = source.boot_args ?? DEFAULT_ARGS
+    let at = given.find(" -- ") catch { _e => given.len() }
+    let out = "${given[..at].trim()} pci=off"
+    for d in drives {
+        if !d.is_root_device { continue }
+        out.push(if d.partuuid is .Some(id) { " root=PARTUUID=$id" } else { " root=/dev/vda" })
+        out.push(if d.is_read_only { " ro" } else { " rw" })
+    }
+    if !x86 { out.push(" earlycon=uart,mmio,0x40002000") }
+    out.push(given[at..])
+    out.trim()
+}
+
+priv fn Vm.fittings(mut vm: Vm) -> mitosis.machine.Fittings needs { mitosis.host.Host, std.sys.Fs } {
+    vm.profile.smt = vm.size.smt
+    vm.profile.track = vm.size.track_dirty_pages
+    let with = mitosis.machine.Fittings { huge: vm.size.huge_pages == "2M", balloon: vm.balloon.is_some(), profile: vm.profile.clone() }
+    for i in 0..vm.drives.len() {
+        let size = mitosis.host.Libc.seek(vm.files[i], 0, 2).to_u64()
+        with.disks.push(if vm.drives[i].is_read_only { mitosis.disk.Disk.read_only(vm.files[i], size) } else { mitosis.disk.Disk.new(vm.files[i], size) })
+        if vm.drives[i].rate_limiter is .Some(c) { with.disks[i].device.limit.update(c) }
+    }
+    let authority: [u8; 32] = [0; 32]
+    mitosis.host.Os.random(mut authority)
+    for c in vm.cards {
+        let n = mitosis.net.Net.attached(vm.taps[with.nets.len()], mitosis.outside.name_server())
+        if mac_bytes(c.guest_mac) is .Some(mac) { n.set_mac(mac) }
+        if vm.mmds is .Some(conf) {
+            if conf.network_interfaces.contains(c.iface_id) {
+                n.metadata.authority = authority
+                n.metadata.address = link_local(conf.ipv4_address) ?? 0
+                n.metadata.v2 = conf.version == "V2"
+                if vm.metadata != "" { n.metadata.data = vm.metadata.clone() }
+            }
+        }
+        if c.rx_rate_limiter is .Some(rx) { n.device.limit.update(rx) }
+        if c.tx_rate_limiter is .Some(tx) { n.tx.update(tx) }
+        with.nets.push(n)
+    }
+    if vm.entropy is .Some(e) {
+        let d = mitosis.machine.entropy()
+        if e.rate_limiter is .Some(c) { d.limit.update(c) }
+        with.rng.push(d)
+    }
+    with.vsocks = std.mem.replace(mut vm.vsocks, [])
+    with
+}
+
+/// Gives the machine this terminal, if there is one.
+priv fn Vm.take_terminal(mut vm: Vm) needs { mitosis.host.Host } {
+    if vm.serial >= 0 { let _ = mitosis.host.Libc.dup2(vm.serial, 1) }
+    if vm.serial >= 0 || mitosis.host.Libc.isatty(0) != 1 { return }
+    let saved: [u64; 16] = [0; 16]
+    let _ = mitosis.host.Libc.tcgetattr(0, mut saved)
+    let raw = saved
+    mitosis.host.Libc.cfmakeraw(mut raw)
+    let _ = mitosis.host.Libc.tcsetattr(0, 0, raw)
+    vm.terminal = .Some(saved)
+}
+
+priv fn Vm.start(mut vm: Vm) needs { std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { Fault } {
+    let prefix = "Start microvm error:"
+    if vm.kernel < 0 { fail fault("$prefix Cannot start microvm without kernel configuration.") }
+    if vm.size.vcpu_count > 32 { fail fault("$prefix This build supports up to 32 vCPUs.") }
+    let _ = mitosis.host.Libc.seek(vm.kernel, 0, 0)
+    let kernel = mitosis.kernel.open(mitosis.outside.read_all(vm.kernel)) catch {
+        _e => fail fault("$prefix System configuration error: Cannot load kernel due to invalid memory configuration or invalid kernel image: it is not an ARM64 Linux kernel")
+    }
+    let initrd: Vec<u8> = []
+    if vm.initrd >= 0 {
+        let _ = mitosis.host.Libc.seek(vm.initrd, 0, 0)
+        initrd = mitosis.outside.read_all(vm.initrd)
+    }
+    let cmdline = command_line(vm.source, vm.drives, vm.x86)
+    if cmdline.len() >= LONGEST_ARGS { fail fault("$prefix Invalid kernel command line: it is too long") }
+    let b = mitosis.machine.Boot { kernel, initrd, cmdline, cpus: vm.size.vcpu_count, ram: vm.size.mem_size_mib * MB }
+    if !b.fits() { fail fault("$prefix Invalid Memory Configuration: the kernel and initrd do not fit in ${vm.size.mem_size_mib} MiB") }
+    // From here on the machine owns what the client set up, so there is no second try.
+    vm.fatal = true
+    let m = try { mitosis.machine.Machine.boot(b, if vm.size.huge_pages == "2M" { mitosis.host.Os.special_ram(b.ram, true, -1)? } else { mitosis.host.guest_memory(b.ram)? }, vm.fittings())? } catch {
+        mitosis.host.Refused { call, code } => {
+            if call.starts_with("CPU vendor mismatched") || call.starts_with("The current CPU model") { fail fault("$prefix Failed to get CPU template: $call") }
+            fail fault("$prefix ${mitosis.console.refused(mitosis.host.Refused { call, code }).text}")
+        }
+        e => fail fault("$prefix ${mitosis.console.explain(e).text}")
+    }
+    vm.fatal = false
+    m.enable_metrics(vm.metrics.fd >= 0)
+    if vm.serial_bucket is .Some(b) { m.serial_limit.update(mitosis.limits.Config { bandwidth: .Some(b.clone()) }) }
+    vm.machines.push(move m)
+    vm.install_balloon()
+    vm.state = .Running
+    vm.take_terminal()
+}
+
+// Snapshots.
+
+/// Creates a state draft.
+priv fn write_file(path: str, bytes: [u8], sync: bool) needs { mitosis.host.Host } fails { Fault } {
+    let fd = mitosis.outside.open(path, .New) catch { _e => fail fault("Cannot perform open on the snapshot backing file: ${trouble()}") }
+    defer { let _ = mitosis.host.Libc.close(fd) }
+    if !mitosis.http.send(fd, bytes) || (sync && !mitosis.host.Os.flush(fd)) { let why = trouble(); let _ = try mitosis.outside.unlink(path); fail fault("Cannot perform write on the snapshot backing file: $why") }
+}
+
+/// Puts the memory at `path`. The machine, or others, may still be reading from the file that was there, so it is replaced.
+priv fn write_memory(m: mitosis.machine.Machine, path: str, sync: bool, diff: bool, shadow: u64, memory: str) needs { mitosis.host.Host, mitosis.host.Cpu, std.Unsafe } fails { Fault } {
+    let existing = diff && shadow != 0 && mitosis.outside.identity(memory,false).is_some()
+    if existing { mitosis.outside.clone_file(memory,path) catch { e => fail fault(e.text) } }
+    let fd = mitosis.outside.open(path, if existing { .Both } else { .New }) catch { _e => fail fault("Cannot perform open on the memory backing file: ${trouble()}") }
+    let good = (if diff && shadow != 0 { (try m.delta(fd,shadow,existing)).is_ok() } else { (try m.save_memory(fd)).is_ok() }) && (!sync || mitosis.host.Os.flush(fd))
+    let why = if good { "" } else { trouble() }
+    let _ = mitosis.host.Libc.close(fd)
+    if good { return }
+    let _ = try mitosis.outside.unlink(path)
+    fail fault("Cannot perform write on the memory backing file: $why")
+}
+
+priv fn Vm.save(mut vm: Vm, g: Given) needs { mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { Fault } {
+    let state = g.need("snapshot_path")?
+    let memory = g.need("mem_file_path")?
+    let kind = g.word("snapshot_type", ["Full", "Diff"])?
+    let sync = g.flag("sync_snapshot_files")? ?? true
+    if vm.state == .NotStarted { fail fault(BEFORE) }
+    let diff = kind == "Diff"
+    let prefix = "Create snapshot error:"
+    if vm.state != .Paused { fail fault("$prefix Cannot save the microVM state: Operation not allowed: snapshot requires a paused microVM") }
+    let old = mitosis.outside.identity(state, true)
+    if state == memory || (old.is_some() && old == mitosis.outside.identity(memory, true)) { fail fault("$prefix `snapshot_path` and `mem_file_path` must differ") }
+    let begun = mitosis.host.Os.micros()
+    let baseline = vm.size.track_dirty_pages && vm.shadow == 0
+    if baseline {
+        vm.shadow = mitosis.host.guest_memory(vm.size.mem_size_mib * MB) catch { e => fail fault(mitosis.console.refused(e).text) }
+    }
+    let saved = false
+    defer {
+        if baseline && !saved {
+            let _ = mitosis.host.Libc.unmap(vm.shadow, vm.size.mem_size_mib * MB)
+            vm.shadow = 0
+        }
+    }
+    let frozen = vm.machines[0].freeze() catch { e => fail fault("$prefix Cannot save the microVM state: ${mitosis.console.refused(e).text}") }
+    let out = std.bytes.Bytes.new()
+    out.push_str(mitosis.machine.FIRECRACKER_HEADER)
+    out.push_str(std.json.encode(Record { balloon: vm.balloon, smt: vm.size.smt, huge: vm.size.huge_pages == "2M", transparent: vm.size.huge_pages == "Transparent", template: vm.template.clone(), custom_cpu: vm.custom_cpu.clone(), entropy: vm.entropy.clone(), mmds: vm.mmds.clone(), mem_size_mib: vm.size.mem_size_mib, drives: vm.drives.clone(), cards: vm.cards.clone(), vsock: vm.sockets.clone() }))
+    out.push_byte('\n')
+    out.push_bytes(frozen)
+    try {
+        let draft = "$state.${mitosis.host.Libc.pid()}"
+        let ram = "$memory.${mitosis.host.Libc.pid()}"
+        let backup = "$ram.old"
+        write_file(draft, out.view_of(), sync)?
+        defer { let _ = try mitosis.outside.unlink(draft) }
+        if mitosis.outside.identity(draft, true) == mitosis.outside.identity(ram, true) || mitosis.outside.identity(draft, true) == mitosis.outside.identity(memory, true) {
+            fail fault("`snapshot_path` and `mem_file_path` must differ")
+        }
+        write_memory(vm.machines[0], ram, sync, diff && !baseline, vm.shadow, memory)?
+        defer { let _ = try mitosis.outside.unlink(ram) }
+        if mitosis.outside.identity(ram, false) == mitosis.outside.identity(state, false) { fail fault("state conflicts with memory draft") }
+        let prior = mitosis.outside.identity(memory, false).is_some()
+        if prior && !mitosis.outside.backup(memory, backup) { fail fault("cannot back up memory file") }
+        let keep = false
+        defer { if prior && !keep { let _ = try mitosis.outside.unlink(backup) } }
+        if prior && mitosis.outside.identity(backup, false) == mitosis.outside.identity(state, false) { fail fault("state conflicts with backup") }
+        if !((try mitosis.outside.rename(ram, memory)).ok() ?? false) { fail fault("cannot replace memory file") }
+        if !((try mitosis.outside.rename(draft, state)).ok() ?? false) {
+            if prior {
+                if !((try mitosis.outside.rename(backup, memory)).ok() ?? false) {
+                    keep = true
+                    fail fault("cannot restore memory file; saved at $backup")
+                }
+            } else { let _ = try mitosis.outside.unlink(memory) }
+            fail fault("cannot replace state file")
+        }
+    } catch { Fault { text } => fail fault("$prefix $text") }
+    if sync {
+        for path in [memory.clone(), state.clone()] {
+            let at = path.rfind("/") ?? path.len()
+            let dir = if at == path.len() { "." } else if at == 0 { "/" } else { path[..at].clone() }
+            mitosis.outside.flush(dir) catch { e => fail fault("$prefix ${e.text}") }
+        }
+    }
+    if vm.shadow != 0 { vm.machines[0].remember(vm.shadow) }
+    saved = true
+    vm.metrics.times.insert(if diff { "vmm_diff_create_snapshot" } else { "vmm_full_create_snapshot" }, mitosis.host.Os.micros() - begun)
+}
+
+/// Splits a state file into its two parts.
+priv fn read_record(bytes: [u8]) -> Option<(Record, mitosis.machine.Frozen)> needs { mitosis.host.Cpu } {
+    let magic = std.bytes.of_str(mitosis.machine.FIRECRACKER_HEADER)
+    if bytes.len() < magic.len() || !bytes[..magic.len()].eq(magic) { return .None }
+    let end = magic.len()
+    while end < bytes.len() && bytes[end] != '\n' { end += 1 }
+    if end == bytes.len() { return .None }
+    let record = std.json.decode_bytes<Record>(bytes[magic.len()..end]) catch { _e => return .None }
+    let f = mitosis.machine.Frozen.parse(bytes[end + 1..])?
+    if f.has_balloon != record.balloon.is_some() || f.ram != record.mem_size_mib * MB || f.disks != record.drives.len() || f.net_count != record.cards.len() || f.has_vsock != (record.vsock.len() == 1) { return .None }
+    for c in record.cards {
+        if mac_bytes(c.guest_mac) is .None || !valid_limits(c.rx_rate_limiter) || !valid_limits(c.tx_rate_limiter) { return .None }
+    }
+    for d in record.drives { if !valid_limits(d.rate_limiter) { return .None } }
+    if record.entropy is .Some(e) { if !valid_limits(e.rate_limiter) { return .None } }
+    if record.mmds is .Some(conf) {
+        if link_local(conf.ipv4_address).is_none() || (conf.version != "V1" && conf.version != "V2") || conf.imds_compat { return .None }
+    }
+    .Some((record, f))
+}
+
+priv fn Vm.load(mut vm: Vm, g: Given) needs { std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { Fault } {
+    let state = g.need("snapshot_path")?
+    let path = g.text("mem_file_path")?
+    let memory = path.clone() ?? ""
+    let kind = "File"
+    if g.get("mem_backend") is .Some(v) {
+        if path.is_some() { fail unreadable("too many fields: either `mem_backend` or `mem_file_path` exclusively is required") }
+        let backend = given(v, ["backend_path", "backend_type"], true)?
+        memory = backend.need("backend_path")?
+        let _ = backend.need("backend_type")?
+        kind = backend.word("backend_type", ["File", "Uffd", "SharedMemfd"])?
+    } else if path.is_none() { fail unreadable("missing field: either `mem_backend` or `mem_file_path` is required") }
+    let diff = g.flag("enable_diff_snapshots")?
+    let track = g.flag("track_dirty_pages")? ?? false
+    let resume = g.flag("resume_vm")? ?? false
+    let realtime = g.flag("clock_realtime")? ?? false
+    let pages = g.word("huge_pages", ["Snapshot", "None", "Transparent", "2M"])?
+    let cards = g.list("network_overrides")?
+    let drives = g.list("drive_overrides")?
+    let pmem = g.list("pmem_overrides")?
+    if path.is_some() || (diff ?? false) { vm.old = true }
+    if vm.state != .NotStarted { fail fault(AFTER) }
+    let prefix = "Load snapshot error:"
+    if vm.configured { fail fault("$prefix Loading a microVM snapshot not allowed after configuring boot-specific resources.") }
+    if kind == "SharedMemfd" { fail cannot("SharedMemfd is unsupported.") }
+    if (kind == "Uffd" || pages == "2M") && mitosis.host.Os.numbers().sol_socket != 1 { fail cannot("Uffd and 2M huge pages require Linux.") }
+    if realtime { fail cannot("`clock_realtime` is for x86_64 only.") }
+    if pages == "Transparent" && !vm.x86 { fail cannot("Transparent huge pages are unsupported.") }
+    if pmem.len() > 0 { fail cannot("Mitosis has no pmem devices.") }
+    let begun = mitosis.host.Os.micros()
+    // Like Firecracker, do not go on with what a failure from here on leaves behind.
+    vm.fatal = true
+    vm.size.track_dirty_pages = track || (diff ?? false)
+    try { vm.revive(state, memory, kind == "Uffd", pages, cards, drives, g.get("vsock_override"))? } catch {
+        Fault { text } => fail fault("$prefix Failed to restore from snapshot: $text")
+    }
+    if vm.size.track_dirty_pages && kind != "Uffd" && vm.shadow == 0 {
+        vm.shadow = mitosis.host.guest_memory(vm.size.mem_size_mib * MB) catch { e => fail fault(mitosis.console.refused(e).text) }
+        vm.machines[0].remember(vm.shadow)
+    }
+    vm.fatal = false
+    vm.state = if resume { .Running } else { .Paused }
+    vm.metrics.times.insert("vmm_load_snapshot", mitosis.host.Os.micros() - begun)
+}
+
+priv fn Vm.revive(mut vm: Vm, state: str, memory: str, lazy: bool, pages: str, cards: [std.json.Value], drives: [std.json.Value], socket: Option<std.json.Value>)
+    needs { std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { Fault } {
+    let from = open_file(state, false)
+    if from < 0 { fail fault("Failed to get snapshot state from file: Failed to open snapshot file: ${trouble()}") }
+    let bytes = mitosis.outside.read_all(from)
+    let _ = mitosis.host.Libc.close(from)
+    if bytes.len() < 8 {
+        fail fault("Failed to get snapshot state from file: Failed to load snapshot state from file: IO Error: File too short to contain CRC")
+    }
+    let .Some((record, frozen)) = read_record(bytes) else {
+        fail fault("Failed to get snapshot state from file: Failed to load snapshot state from file: it is damaged, or not from this version of Mitosis on this kind of host")
+    }
+    for v in cards {
+        let c = given(v, [], false)?
+        let id = c.need("iface_id")?
+        let name = c.need("host_dev_name")?
+        let found = false
+        for card in mut record.cards {
+            if card.iface_id == id { card.host_dev_name = name.clone(); found = true }
+        }
+        if !found { fail fault("Unknown Network Device.") }
+    }
+    for v in drives {
+        let o = given(v, ["drive_id", "path_on_host"], true)?
+        let id = o.need("drive_id")?
+        let found = false
+        for i in 0..record.drives.len() { if record.drives[i].drive_id == id {
+            record.drives[i].path_on_host = o.need("path_on_host")?
+            found = true
+        } }
+        if !found { fail fault("Unknown Block Device.") }
+    }
+    if socket is .Some(v) {
+        let path = given(v, [], false)?.need("uds_path")?
+        if record.vsock.len() == 0 { fail fault("Unknown Vsock Device.") }
+        record.vsock[0].uds_path = path
+    }
+    for card in record.cards { vm.taps.push(attach_card(card.host_dev_name, vm.allow_internal)?) }
+    for d in record.drives { vm.files.push(open_drive(d)?) }
+    for s in record.vsock { vm.vsocks.push(listen(s)?) }
+    if record.custom_cpu != "null" {
+        vm.set_cpu(parse(std.bytes.of_str(record.custom_cpu))?)?
+    } else { vm.select_template(record.template)? }
+    vm.size = Size { smt: record.smt, track_dirty_pages: vm.size.track_dirty_pages, mem_size_mib: record.mem_size_mib, vcpu_count: frozen.count() }
+    vm.balloon = record.balloon
+    vm.drives = record.drives.clone()
+    vm.cards = record.cards.clone()
+    vm.entropy = record.entropy.clone()
+    vm.mmds = record.mmds.clone()
+    vm.sockets = record.vsock.clone()
+    let huge = pages == "2M" || (pages == "Snapshot" && record.huge)
+    if huge && !lazy { fail fault("File restore does not support hugetlbfs. Use Uffd or select None.") }
+    let m = if lazy {
+        let .Some(fd) = mitosis.sock.connect_file(memory) else { fail fault("Failed to connect to Uffd socket") }
+        if huge { vm.size.huge_pages = "2M" }
+        try {
+            let base = mitosis.host.Os.special_ram(frozen.ram, huge, fd)?
+            mitosis.machine.Machine.thaw_at(frozen, base, vm.fittings())?
+        } catch { e => fail fault(mitosis.console.refused(e).text) }
+    } else {
+        let ram = open_file(memory, false)
+        if ram < 0 { fail fault("Failed to load guest memory: Error creating guest memory from file: Failed to load guest memory: ${trouble()}") }
+        defer { let _ = mitosis.host.Libc.close(ram) }
+        let restored = mitosis.machine.Machine.thaw(frozen, ram, vm.fittings()) catch { e => fail fault(mitosis.console.refused(e).text) }
+        // A second private mapping of the same validated file is the pre-resume
+        // reference. Device writes at thaw are included. Only updated reference
+        // pages become anonymous when remember advances a published snapshot.
+        if vm.x86 && vm.size.track_dirty_pages {
+            vm.shadow = mitosis.host.Os.map(frozen.ram, ram, false, true) catch { e => fail fault(mitosis.console.refused(e).text) }
+        }
+        restored
+    }
+    if vm.x86 && (pages == "Transparent" || (pages == "Snapshot" && record.transparent)) {
+        m.transparent()
+        vm.size.huge_pages = "Transparent"
+    }
+    m.enable_metrics(vm.metrics.fd >= 0)
+    if vm.serial_bucket is .Some(b) { m.serial_limit.update(mitosis.limits.Config { bandwidth: .Some(b.clone()) }) }
+    vm.machines.push(move m)
+    vm.take_terminal()
+}
+
+// Requests.
+
+priv fn Vm.act(mut vm: Vm, g: Given) needs { std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { Fault } {
+    let _ = g.need("action_type")?
+    match g.word("action_type", ["FlushMetrics", "InstanceStart", "SendCtrlAltDel"])? {
+        "InstanceStart" => {
+            if vm.state != .NotStarted { fail fault(AFTER) }
+            vm.start()?
+        }
+        "FlushMetrics" => {
+            if vm.state == .NotStarted { fail fault(BEFORE) }
+            if !vm.flush_metrics() { fail fault("Internal VMM error: Metrics error: Failed to write metrics: ${trouble()}") }
+        }
+        _ => {
+            if vm.state == .NotStarted { fail fault(BEFORE) }
+            if !vm.machines[0].power_button() { fail fault("Internal VMM error: PL061 GPIO error: The guest has reconfigured the power button line as an output") }
+        }
+    }
+}
+
+@derive(std.Json)
+struct InterfaceConfig {
+    pub iface_id: str
+    pub host_dev_name: str
+    pub guest_mac: Option<str>
+    pub mtu: Option<u64>
+    pub rx_rate_limiter: Option<mitosis.limits.Config>
+    pub tx_rate_limiter: Option<mitosis.limits.Config>
+}
+
+/// Everything there is, in the form that `--config-file` reads.
+priv fn Vm.config(vm: Vm) -> str {
+    let cards: Vec<InterfaceConfig> = []
+    for c in vm.cards {
+        cards.push(InterfaceConfig { iface_id: c.iface_id.clone(), host_dev_name: c.host_dev_name.clone(), guest_mac: if c.automatic { .None } else { .Some(c.guest_mac.clone()) }, mtu: .None, rx_rate_limiter: c.rx_rate_limiter.clone(), tx_rate_limiter: c.tx_rate_limiter.clone() })
+    }
+    let vsock = if vm.sockets.len() == 0 { "null" } else { std.json.encode(vm.sockets[0]) }
+    let out = "{\"balloon\":${std.json.encode(vm.balloon)},\"drives\":${std.json.encode(vm.drives)},\"boot-source\":${std.json.encode(vm.source)},\"cpu-config\":null,\"logger\":null,"
+    out.push("\"machine-config\":${vm.size_json()},\"metrics\":null,\"mmds-config\":${std.json.encode(vm.mmds)},\"network-interfaces\":${std.json.encode(cards)},")
+    out.push("\"vsock\":$vsock,\"entropy\":${std.json.encode(vm.entropy)},\"pmem\":[],\"memory-hotplug\":null,\"device-passthrough\":[]}")
+    out
+}
+
+/// The name of a drive or interface, from the path.
+priv fn check_id(words: [str]) -> str fails { Fault } {
+    if words.len() < 2 || words[1] == "" { fail fault("The ID cannot be empty.") }
+    for c in std.bytes.of_str(words[1]) {
+        if !(c == '_' || (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z')) { fail fault("API Resource IDs can only contain alphanumeric characters and underscores.") }
+    }
+    words[1].clone()
+}
+
+priv const SIZE_FIELDS: [str; 8] = ["vcpu_count", "mem_size_mib", "smt", "cpu_template", "track_dirty_pages", "huge_pages", "pcie_hotplug_ports", "mem_backend"]
+priv const SOURCE_FIELDS: [str; 3] = ["kernel_image_path", "initrd_path", "boot_args"]
+priv const DRIVE_FIELDS: [str; 16] = [
+    "drive_id", "partuuid", "is_root_device", "cache_type", "dmb_size_mib", "is_read_only", "discard", "num_queues", "path_on_host", "rate_limiter"
+    "io_engine", "image_format", "blk_size", "topology", "socket", "drive_id"
+]
+priv const CARD_FIELDS: [str; 7] = ["iface_id", "host_dev_name", "guest_mac", "mtu", "dmb_size_mib", "rx_rate_limiter", "tx_rate_limiter"]
+priv const VSOCK_FIELDS: [str; 4] = ["vsock_id", "guest_cid", "uds_path", "dmb_size_mib"]
+priv const LOGGER_FIELDS: [str; 5] = ["log_path", "level", "show_level", "show_log_origin", "module"]
+priv const LOAD_FIELDS: [str; 14] = [
+    "snapshot_path", "mem_file_path", "mem_backend", "enable_diff_snapshots", "track_dirty_pages", "resume_vm", "network_overrides", "vsock_override"
+    "drive_overrides", "pmem_overrides", "clock_realtime", "huge_pages", "snapshot_path", "snapshot_path"
+]
+
+/// Parts of Firecracker's API that Mitosis has nothing for.
+priv fn missing(what: str) -> Option<str> {
+    match what {
+        "device-passthrough" => .Some("Mitosis has no device passthrough.")
+        "enclave" => .Some("Mitosis has no enclaves.")
+
+        "hotplug" => .Some("Mitosis has no memory hotplug.")
+        "pmem" => .Some("Mitosis has no pmem devices.")
+        _ => .None
+    }
+}
+
+/// Without the slashes around it.
+priv fn bare(path: str) -> str {
+    let path = path.clone()
+    while path.starts_with("/") { path = path[1..].clone() }
+    if path.ends_with("/") { path = path[..path.len() - 1].clone() }
+    path
+}
+
+/// Whether this can be answered while the guest runs. The balloon's figures are the machine's own.
+fn plain(r: mitosis.microhttp.Request) -> bool { r.method == "GET" && !bare(r.path).starts_with("balloon/") }
+
+test "only requests that leave the machine alone are plain" {
+    for (method, path, expected) in [("GET", "/", true), ("GET", "/balloon", true), ("GET", "//balloon/statistics", false), ("PUT", "/mmds", false), ("PATCH", "/vm", false)] {
+        assert plain(mitosis.microhttp.Request { method: method.clone(), path: path.clone(), body: .None }) == expected
+    }
+}
+
+/// Answers a GET from what is known here, without the machine.
+priv fn Vm.show(mut vm: Vm, r: mitosis.microhttp.Request) -> str fails { Fault } {
+    let path = bare(r.path)
+    let words = path.split("/")
+    let what = words[0].clone()
+    if path == "mmds" {
+        if vm.mmds is .Some(conf) {
+            if conf.disable_host_get { fail fault("MMDS error: GET /mmds is disabled.") }
+        }
+        if r.body.is_none() { vm.count("get_api_requests.mmds_count"); return if vm.metadata == "" { "null" } else { vm.metadata.clone() } }
+    }
+    if path == "balloon" { return vm.balloon_request(path, r)? }
+    if r.body.is_some() { fail fault("GET request cannot have a body.") }
+    match what {
+        "" => {
+            vm.count("get_api_requests.instance_info_count")
+            let state = match vm.state {
+                .NotStarted => "Not started"
+                .Running => "Running"
+                .Paused => "Paused"
+            }
+            return "{\"id\":${std.json.encode(vm.id)},\"state\":\"$state\",\"vmm_version\":\"$VERSION\",\"app_name\":\"Firecracker\"}"
+        }
+        "enclave" => fail fault("Enclave config error: No enclave has been configured")
+        "version" => {
+            vm.count("get_api_requests.vmm_version_count")
+            return "{\"firecracker_version\":\"$VERSION\"}"
+        }
+        "machine-config" => {
+            vm.count("get_api_requests.machine_cfg_count")
+            return vm.size_json()
+        }
+        "vm" if words.len() > 1 && words[1] == "config" => return vm.config()
+        _ => if missing(what) is .Some(why) { fail cannot(why) } else { fail fault("Invalid request method and/or path: ${r.method} $what.") }
+    }
+}
+
+/// Carries out one request. Returns the JSON to answer with, or "" for none.
+priv fn Vm.obey(mut vm: Vm, r: mitosis.microhttp.Request) -> str
+    needs { std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { Fault } {
+    let path = bare(r.path)
+    let words = path.split("/")
+    let what = words[0].clone()
+    let unknown = "Invalid request method and/or path: ${r.method} $what."
+    if path == "mmds/config" && r.method == "PUT" {
+        let .Some(body) = r.body.clone() else { fail fault("Empty PUT request.") }
+        vm.configure_metadata(parse(body)?)?
+        return ""
+    }
+    if path == "mmds" && (r.method == "PUT" || r.method == "PATCH") {
+        let .Some(data) = r.body.clone() else { fail fault("Empty ${r.method} request.") }
+        vm.metadata_write(data, r.method == "PATCH")?
+        return ""
+    }
+    if vm.state == .NotStarted {
+        if r.method == "GET" && r.body.is_none() && ["balloon/statistics", "balloon/hinting/status", "hotplug/memory"].to_vec().contains(path) { fail fault(BEFORE) }
+        if r.method == "PATCH" && (path == "balloon" || path == "balloon/statistics" || path == "hotplug/memory") {
+            let .Some(raw) = r.body.clone() else { fail fault("Empty PATCH request.") }
+            let key = if path == "balloon" { "amount_mib" } else if path == "hotplug/memory" { "requested_size_mib" } else { "stats_polling_interval_s" }
+            let g = given(parse(raw)?, [key.clone()], true)?
+            if g.number(key, if path == "balloon/statistics" { 65535 } else { 4294967295 })?.is_none() { fail unreadable("missing field `$key`") }
+            fail fault(BEFORE)
+        }
+        if r.method == "PATCH" && path == "balloon/hinting/start" {
+            if r.body is .Some(bytes) { let _ = given(parse(bytes)?, [], false)?.flag("acknowledge_on_stop")? }
+            fail fault(BEFORE)
+        }
+        if r.method == "PATCH" && path == "balloon/hinting/stop" { fail fault(BEFORE) }
+        if r.method == "PATCH" && what == "pmem" {
+            let id = check_id(words)?
+            let .Some(raw) = r.body.clone() else { fail fault("Empty PATCH request.") }
+            let g = given(parse(raw)?, ["id", "rate_limiter"], true)?
+            if g.need("id")? != id { fail fault("The id from the path does not match the id from the body!") }
+            let _ = limiter(g, "rate_limiter")?
+            fail fault(BEFORE)
+        }
+    }
+    if what == "balloon" { return vm.balloon_request(path, r)? }
+    if r.method == "GET" { return vm.show(r)? }
+    if r.method == "DELETE" {
+        if ["drives", "network-interfaces", "pmem", "device-passthrough"].to_vec().contains(what) {
+            let _ = check_id(words)?
+            if r.body is .Some(bytes) { let _ = given(parse(bytes)?, ["force"], true)?.flag("force")? }
+            if vm.state == .NotStarted { fail fault(BEFORE) }
+            fail cannot("Mitosis cannot unplug devices.")
+        }
+        fail fault(unknown)
+    }
+    let .Some(body) = r.body.clone() else { fail fault("Empty ${r.method} request.") }
+    if r.method == "PATCH" {
+        match what {
+            "vm" => {
+                let g = given(parse(body)?, ["state"], true)?
+                let _ = g.need("state")?
+                let state = g.word("state", ["Paused", "Resumed"])?
+                if vm.state == .NotStarted { fail fault(BEFORE) }
+                let begun = mitosis.host.Os.micros()
+                vm.state = if state == "Paused" { .Paused } else { .Running }
+                vm.metrics.times.insert(if state == "Paused" { "vmm_pause_vm" } else { "vmm_resume_vm" }, mitosis.host.Os.micros() - begun)
+            }
+            "machine-config" => {
+                let g = given(parse(body)?, SIZE_FIELDS, true)?
+                if g.value.len() == 0 { fail fault("Empty PATCH request.") }
+                vm.set_size(g, false)?
+            }
+            "drives" => {
+                let id = check_id(words)?
+                vm.change_drive(id, given(parse(body)?, ["drive_id", "path_on_host", "rate_limiter"], true)?)?
+            }
+            "network-interfaces" => {
+                let id = check_id(words)?
+                vm.change_net(id, given(parse(body)?, ["iface_id", "rx_rate_limiter", "tx_rate_limiter"], true)?)?
+            }
+            _ => if missing(what) is .Some(why) { fail cannot(why) } else { fail fault(unknown) }
+        }
+        return ""
+    }
+    match what {
+        "cpu-config" => vm.set_cpu(parse(body)?)?
+        "actions" => vm.act(given(parse(body)?, ["action_type"], true)?)?
+        "boot-source" => vm.set_source(given(parse(body)?, SOURCE_FIELDS, true)?)?
+        "machine-config" => vm.set_size(given(parse(body)?, SIZE_FIELDS, true)?, true)?
+        "logger" => vm.set_logger(given(parse(body)?, LOGGER_FIELDS, true)?)?
+        "metrics" => vm.set_metrics(given(parse(body)?, [], false)?)?
+        "device-passthrough" => {
+            let id = check_id(words)?
+            let g = given(parse(body)?, ["id", "sbdf"], true)?
+            if g.need("id")? != id { fail fault("The id from the path does not match the id from the body!") }
+            let _ = g.need("sbdf")?
+            fail fault("Incompatible device configuration: Passthrough devices attached, but PCI disabled")
+        }
+        "entropy" => vm.set_entropy(parse(body)?)?
+        "serial" => vm.set_serial(given(parse(body)?, ["serial_out_path", "rate_limiter"], true)?)?
+        "vsock" => vm.set_vsock(given(parse(body)?, VSOCK_FIELDS, true)?)?
+        "drives" => {
+            let id = check_id(words)?
+            let g = given(parse(body)?, DRIVE_FIELDS[..15], true)?
+            if g.need("drive_id")? != id { fail fault("The id from the path does not match the id from the body!") }
+            vm.set_drive(g)?
+        }
+        "network-interfaces" => {
+            let id = check_id(words)?
+            let g = given(parse(body)?, CARD_FIELDS, true)?
+            let inside = g.need("iface_id")?
+            if inside != id { fail fault("The id from the path [$id] does not match the id from the body [$inside]!") }
+            vm.set_card(g)?
+        }
+        "snapshot" => {
+            if words.len() < 2 { fail fault("Missing snapshot operation type.") }
+            match words[1] {
+                "create" => vm.save(given(parse(body)?, ["snapshot_type", "snapshot_path", "mem_file_path", "sync_snapshot_files"], true)?)?
+                "load" => vm.load(given(parse(body)?, LOAD_FIELDS[..12], true)?)?
+                _ => fail fault("Invalid request method and/or path: PUT /snapshot/${words[1]}.")
+            }
+        }
+        _ => if missing(what) is .Some(why) { fail cannot(why) } else { fail fault(unknown) }
+    }
+    ""
+}
+
+/// The name under which Firecracker counts requests to `path`.
+priv fn counted(path: str) -> str {
+    match path {
+        "actions" => "actions"
+        "boot-source" => "boot_source"
+        "drives" => "drive"
+        "logger" => "logger"
+        "machine-config" => "machine_cfg"
+        "metrics" => "metrics"
+        "network-interfaces" => "network"
+        "mmds" => "mmds"
+        "serial" => "serial"
+        "cpu-config" => "cpu_cfg"
+        "pmem" => "pmem"
+        "enclave" => "enclave"
+        "device-passthrough" => "device_passthrough"
+        "hotplug" => "hotplug_memory"
+        "vsock" => "vsock"
+        _ => ""
+    }
+}
+
+/// The whole answer to one request, as it is sent.
+fn Vm.answer(mut vm: Vm, r: mitosis.microhttp.Request) -> Vec<u8> needs { std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } {
+    vm.begin(r)
+    let start = mitosis.host.Os.micros()
+    let got = try vm.obey(r)
+    vm.finish(r, got, start)
+}
+
+/// The same for a plain request.
+fn Vm.answer_plain(mut vm: Vm, r: mitosis.microhttp.Request) -> Vec<u8> needs { mitosis.host.Host } {
+    vm.begin(r)
+    let start = mitosis.host.Os.micros()
+    let got = try vm.show(r)
+    vm.finish(r, got, start)
+}
+
+/// Which counters a request has, and whether it has them.
+priv fn counters(r: mitosis.microhttp.Request) -> (str, bool) {
+    let words = r.path.split("/")
+    let name = if words.len() > 1 { counted(words[1]) } else { "" }
+    let group = if r.method == "PUT" { "put_api_requests" } else { "patch_api_requests" }
+    ("$group.$name", name != "" && r.method != "GET" && r.method != "DELETE")
+}
+
+priv fn Vm.begin(mut vm: Vm, r: mitosis.microhttp.Request) needs { mitosis.host.Host } {
+    let shown = if r.path.starts_with("/mmds") { "" } else if r.body is .Some(b) { " with body ${std.json.encode(std.text.from_utf8_lossy(b))}" } else { "" }
+    let method = "${r.method[..1]}${std.text.ascii_lower_str(r.method[1..].clone())}"
+    vm.say(1332u64, 3, "The API server received a $method request on \"${r.path}\"$shown.")
+    let (counter, counts) = counters(r)
+    if counts { vm.count("${counter}_count") }
+    for name in ["enclave", "hotplug_memory"] { if r.method == "GET" && counter.ends_with(".$name") { vm.count("get_api_requests.${name}_count") } }
+    vm.old = false
+}
+
+priv fn Vm.finish(mut vm: Vm, r: mitosis.microhttp.Request, got: Result<str, Fault>, start: u64) -> Vec<u8> needs { mitosis.host.Host } {
+    match got {
+        .Ok(json) => {
+            let latency = match r.path {
+                "/snapshot/create" => "full_create_snapshot"
+                "/snapshot/load" => "load_snapshot"
+                "/vm" if r.method == "PATCH" => if vm.state == .Paused { "pause_vm" } else { "resume_vm" }
+                _ => ""
+            }
+            if latency != "" { vm.metrics.times.insert(latency, mitosis.host.Os.micros() - start) }
+            if vm.old { vm.count("deprecated_api.deprecated_http_api_calls") }
+            vm.say(1350u64, 3, "The request was executed successfully. Status code: ${if json == "" { "204 No Content" } else { "200 OK" }}.")
+            mitosis.microhttp.answer(if json == "" { 204 } else { 200 }, json, vm.old)
+        }
+        .Err(Fault { text }) => {
+            let (counter, counts) = counters(r)
+            if counts { vm.count("${counter}_fails") }
+            let status: u64 = if text == TOO_LARGE { 413 } else if text == "MMDS error: GET /mmds is disabled." { 405 } else { 400 }
+            let reason = if status == 413 { "Payload too large" } else if status == 405 { "Method Not Allowed" } else { "Bad Request" }
+            vm.say(1358u64, 1, "Received Error. Status code: $status $reason. Message: $text")
+            mitosis.microhttp.answer(status, "{\"fault_message\":${std.json.encode(text)}}", vm.old)
+        }
+    }
+}
+
+/// Applies a whole configuration, in Firecracker's order, and starts the machine.
+priv fn Vm.configure(mut vm: Vm, text: [u8]) needs { std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { Fault } {
+    let g = given(parse(text)?, [], false)?
+    if g.value.get_view("drives").is_none() { fail unreadable("missing field `drives`") }
+    let .Some(source) = g.get("boot-source") else { fail unreadable("missing field `boot-source`") }
+    for k in ["memory-hotplug", "enclave"] {
+        if g.get(k).is_some() { fail cannot("Mitosis has nothing for `$k`.") }
+    }
+    for k in ["pmem", "device-passthrough"] { if g.list(k)?.len() > 0 { fail cannot("Mitosis has nothing for `$k`.") } }
+    if g.get("logger") is .Some(v) { vm.set_logger(given(v, LOGGER_FIELDS, true)?)? }
+    if g.get("metrics") is .Some(v) { vm.set_metrics(given(v, [], false)?)? }
+    if g.get("machine-config") is .Some(v) { vm.set_size(given(v, SIZE_FIELDS, true)?, true)? }
+    if g.get("cpu-config") is .Some(v) {
+        if v.as_str() is .Some(path) {
+            let bytes = std.sys.Fs.read(path) catch { _e => fail fault("Cannot read CPU template file.") }
+            vm.set_cpu(parse(bytes)?)?
+        } else { vm.set_cpu(v)? }
+    }
+    if g.get("balloon") is .Some(v) { vm.set_balloon(v)? }
+    if g.get("serial").is_some() || g.get("serial-config").is_some() { fail cannot("Configure the serial port through PUT /serial.") }
+    vm.set_source(given(source, SOURCE_FIELDS, true)?)?
+    for v in g.list("drives")? { vm.set_drive(given(v, DRIVE_FIELDS[..15], true)?)? }
+    for v in g.list("network-interfaces")? { vm.set_card(given(v, CARD_FIELDS, true)?)? }
+    if g.get("entropy") is .Some(v) { vm.set_entropy(v)? }
+    if g.get("mmds-config") is .Some(v) { vm.configure_metadata(v)? }
+    if g.get("vsock") is .Some(v) { vm.set_vsock(given(v, VSOCK_FIELDS, true)?)? }
+    vm.start()?
+}
+
+// The process.
+
+/// A pipelined reader may briefly fall behind. Bound the wait for socket space.
+priv fn reply(fd: i32, bytes: [u8]) -> bool needs { mitosis.host.Host } {
+    let at: u64 = 0
+    let waited = false
+    while at < bytes.len() {
+        let n = mitosis.host.Libc.write(fd, bytes[at..])
+        if n > 0 {
+            at += n.to_u64()
+            continue
+        }
+        if waited || n == 0 || mitosis.host.Os.errno() != mitosis.host.Os.numbers().blocked { return false }
+        waited = true
+        let writable: [u64; 1] = [fd.to_u64() | (4 << 32)]
+        if mitosis.host.Libc.poll(mut writable, 1, 50) <= 0 { return false }
+    }
+    true
+}
+
+/// Takes in what `c` sent, up to a little more than a request may have. Whether there may be more, and whether the client is gone.
+priv fn Client.receive(mut c: Client, limit: u64) -> (bool, bool) needs { mitosis.host.Host } {
+    let buf: [u8; 4096] = [0; 4096]
+    while true {
+        let n = mitosis.host.Libc.read(c.fd, mut buf)
+        if n <= 0 { return (false, n == 0 || mitosis.host.Os.errno() != mitosis.host.Os.numbers().blocked) }
+        c.got.push_bytes(buf[..n.to_u64()])
+        // Enough for any request that will be accepted.
+        if c.got.len() > limit + 65536 { return (true, false) }
+    }
+    (false, false)
+}
+
+/// The next whole request, or `.None` until more arrives. `gone` if there is no use in going on.
+priv fn Client.next(mut c: Client, limit: u64, mut gone: bool) -> Option<mitosis.microhttp.Request> needs { mitosis.host.Host } {
+    let next = mitosis.microhttp.take(mut c.got, limit) catch { mitosis.microhttp.Wrong { text } => {
+        let _ = mitosis.http.send(c.fd, mitosis.microhttp.answer(400, "{\"fault_message\":${std.json.encode(text)}}", false))
+        gone = true
+        return .None
+    } }
+    match next {
+        .Wait => .None
+        .Invite => {
+            if !mitosis.http.send(c.fd, b"HTTP/1.1 100 Continue\r\n\r\n") { gone = true }
+            .None
+        }
+        .Whole { request } => .Some(request)
+    }
+}
+
+/// Reads what `c` sent and answers it. False once the client is gone, or cannot be understood.
+priv fn attend(mut vm: Vm, mut c: Client, limit: u64) -> bool needs { std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } {
+    // There is no second event for what is left unread now.
+    while true {
+        let (more, gone) = c.receive(limit)
+        let first = c.held.take()
+        while !vm.fatal {
+            let .Some(request) = (if first.is_some() { first.take() } else { c.next(limit, mut gone) }) else { break }
+            if !reply(c.fd, vm.answer(request)) { return false }
+        }
+        if gone { return false }
+        if !more || vm.fatal { return true }
+    }
+    true
+}
+
+/// Answers plain requests while the guest runs, up to the first that is not. That one is kept in `held`.
+priv fn glance(mut vm: Vm, mut c: Client, limit: u64) -> bool needs { mitosis.host.Host } {
+    if c.held.is_some() { return true }
+    while true {
+        let (more, gone) = c.receive(limit)
+        while c.next(limit, mut gone) is .Some(request) {
+            if !plain(request) {
+                // The end of the connection shows again when the rest is read.
+                c.held = .Some(request)
+                return true
+            }
+            if !reply(c.fd, vm.answer_plain(request)) { return false }
+        }
+        if gone { return false }
+        if !more { return true }
+    }
+    true
+}
+
+struct Orders { filter_calls: bool = true, allow_internal: bool = false, start: Option<u64> = .None, cpu_start: Option<u64> = .None, parent_cpu: u64 = 0, metadata: str = "", metadata_limit: Option<u64> = .None, id: str = "anonymous-instance", sock: str = "/run/firecracker.socket", config: str = "", api: bool = true, limit: u64 = 51200, log: Map<str, str>, metrics: str = "" }
+
+priv fn failure(text: str) -> mitosis.console.Failure { mitosis.console.Failure { text: text.clone() } }
+
+/// The options that Firecracker has. `.None` if one of them was only a question, which is answered then.
+priv fn orders(args: [str]) -> Option<Orders> needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    let o = Orders { log: Map.new() }
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !seen.insert(a.clone()) { fail failure("The argument '$a' was provided more than once.") }
+        match a {
+            "--help" | "-h" => {
+                let _ = mitosis.http.send(1, std.bytes.of_str("Mitosis Firecracker v$VERSION API\n--api-sock PATH  --id ID  --config-file FILE  --no-api  --allow-internal-network\n--metadata FILE  --mmds-size-limit BYTES  --http-api-max-payload-size BYTES\n--log-path PATH  --level LEVEL  --module PREFIX  --show-level  --show-log-origin  --metrics-path PATH\n--no-seccomp  --version\n"))
+                return .None
+            }
+            "--version" => {
+                let _ = mitosis.http.send(1, std.bytes.of_str("Firecracker v$VERSION\nMitosis compatible with Firecracker v$VERSION\n"))
+                return .None
+            }
+            "--allow-internal-network" => { o.allow_internal = true }
+            "--no-api" => { o.api = false }
+            "--no-seccomp" => { o.filter_calls = false }
+            "--show-level" | "--show-log-origin" => o.log.insert(a, "true")
+            "--module" | "--metadata" | "--mmds-size-limit" | "--api-sock" | "--id" | "--config-file" | "--log-path" | "--level" | "--metrics-path" | "--http-api-max-payload-size" | "--start-time-us" | "--start-time-cpu-us" | "--parent-cpu-time-us" => {
+                if i == args.len() { fail failure("The argument '$a' requires a value, but none was supplied.") }
+                let v = args[i].clone()
+                i += 1
+                match a {
+                    "--metadata" => { o.metadata = v }
+                    "--mmds-size-limit" => { o.metadata_limit = .Some(std.num.parse_u64(v) catch { _e => fail failure("$v is not a size") }) }
+                    "--api-sock" => { o.sock = v }
+                    "--id" => { o.id = v }
+                    "--config-file" => { o.config = v }
+                    "--metrics-path" => { o.metrics = v }
+                    "--module" | "--log-path" | "--level" => o.log.insert(a, v)
+                    "--http-api-max-payload-size" => { o.limit = std.num.parse_u64(v) catch { _e => fail failure("$v is not a size") } }
+                    "--start-time-us" => { o.start = .Some(std.num.parse_u64(v) catch { _e => fail failure("Invalid start time") }) }
+                    "--start-time-cpu-us" => { o.cpu_start = .Some(std.num.parse_u64(v) catch { _e => fail failure("Invalid CPU start time") }) }
+                    _ => { o.parent_cpu = std.num.parse_u64(v) catch { _e => fail failure("Invalid parent CPU time") } }
+                }
+            }
+            "--seccomp-filter" | "--boot-timer" | "--enable-pci" | "--snapshot-version" | "--describe-snapshot" =>
+                fail failure("Mitosis does not support Firecracker's $a.")
+            _ => fail failure("Found argument '$a' which wasn't expected, or isn't valid in this context.")
+        }
+    }
+    if o.limit > 0xffff_ffff { fail failure("The HTTP payload limit exceeds 4294967295 bytes.") }
+    if !o.api && o.config == "" { fail failure("Argument '--config-file' required, but not found.") }
+    if o.id.len() == 0 || o.id.len() > 64 { fail failure("Invalid instance ID: its length must be from 1 to 64.") }
+    for c in std.bytes.of_str(o.id) {
+        if !(c == '-' || (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z')) { fail failure("Invalid instance ID: only letters, digits and '-' are allowed.") }
+    }
+    .Some(o)
+}
+
+/// The logger and metrics of the command line.
+priv fn Vm.prepare(mut vm: Vm, o: Orders) needs { mitosis.host.Host } fails { Fault } {
+    if o.log.len() > 0 {
+        let b = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+        if o.log.lookup("--log-path") is .Some(p) { b.push("log_path", .Str(p)) }
+        if o.log.lookup("--module") is .Some(filter) { b.push("module", .Str(filter)) }
+        if o.log.lookup("--level") is .Some(l) { b.push("level", .Str(l)) }
+        if o.log.contains("--show-level") { b.push("show_level", .Bool(true)) }
+        if o.log.contains("--show-log-origin") { b.push("show_log_origin", .Bool(true)) }
+        vm.set_logger(Given { value: b.finish() })?
+    }
+    if o.metrics != "" {
+        let b = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+        b.push("metrics_path", .Str(o.metrics.clone()))
+        vm.set_metrics(Given { value: b.finish() })?
+    }
+}
+
+priv fn Desk.accept(mut desk: Desk) needs { mitosis.host.Host } {
+    while mitosis.sock.accept(desk.listener) is .Some(fd) {
+        desk.counter += 1
+        if desk.clients.len() < CLIENTS && mitosis.host.Os.watch(desk.kq, fd, desk.counter, false) { desk.clients.push(Client { name: desk.counter, fd, got: std.bytes.Bytes.new() }) } else { let _ = mitosis.host.Libc.close(fd) }
+    }
+}
+
+priv fn Desk.dismiss(mut desk: Desk, i: u64) needs { mitosis.host.Host } {
+    let _ = mitosis.host.Libc.close(desk.clients[i].fd)
+    let _ = try desk.clients.swap_remove(i)
+}
+
+/// Does what it can while the guest runs. False if the processors have to stop for the rest.
+priv fn Office.visit(mut o: Office) -> bool needs { mitosis.host.Host } {
+    for e in mitosis.host.Os.events(o.desk.kq) {
+        if e.what == .Timer { o.desk.left.push(e); continue }
+        if e.name == NAME_LISTENER { o.desk.accept(); continue }
+        for i in 0..o.desk.clients.len() { if o.desk.clients[i].name == e.name {
+            if !glance(mut o.vm, mut o.desk.clients[i], o.desk.limit) { o.desk.dismiss(i) } else if o.desk.clients[i].held.is_some() { o.desk.left.push(e) }
+            break
+        } }
+    }
+    o.desk.left.len() == 0
+}
+
+/// Serves the API and runs the machine, both on this thread: a machine belongs to the thread that made it. While it runs,
+/// plain requests are answered on another, and nothing here is touched meanwhile. Returns when the guest is off.
+priv fn serve(mut vm: Vm, listener: i32, limit: u64)
+    needs { std.tasks.Tasks, std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.console.Failure } {
+    let kq = mitosis.host.Os.queue()
+    if listener >= 0 && !mitosis.host.Os.watch(kq, listener, NAME_LISTENER, false) { fail failure("cannot watch the API socket") }
+    let next_metrics = mitosis.host.Os.micros() + METRICS_MS * 1000
+    let armed = false
+    let desk = Desk { kq, listener, limit }
+    let seen = std.bytes.Bytes.new()
+    let announced = false
+    while !vm.fatal {
+        // A timer stops every vCPU. Keep periodic work for configured
+        // sinks even while paused, without interrupting unrelated guests.
+        if !armed && (vm.balloon.is_some() || vm.metrics.fd >= 0) {
+            armed = mitosis.host.Os.alarm(kq, 1000)
+        }
+        if vm.state == .Running {
+            if !announced && vm.cards.len() > 0 && mitosis.host.Os.numbers().internet[0] == 16 {
+                announced = true
+                let notice = "Using Mitosis networking on macOS. No TAP device is used."
+                if vm.log.fd >= 0 && vm.log.level >= 2 && "firecracker::api_server".starts_with(vm.log.module) { vm.say(1600u64, 2, notice) }
+                else { let _ = mitosis.host.Libc.write(2, std.bytes.of_str("$notice\n")) }
+            }
+            let want = mitosis.console.Want { stop: kq, input: if vm.serial >= 0 { -1 } else { 0 }, show: true }
+            let machines = std.mem.replace(mut vm.machines, [])
+            let office = std.sync.Mutex.new(Office { vm: std.mem.replace(mut vm, blank("")), desk: std.mem.replace(mut desk, Desk { kq, listener, limit }) })
+            let end = try mitosis.console.visited(mut machines[0], want, mut seen, { => office.with { o => o.visit() } })
+            let back = office.into_inner()
+            vm = back.vm
+            desk = back.desk
+            vm.machines = move machines
+            if end? != .Stopped { return }
+        } else { let _ = mitosis.console.ready(kq, -1) }
+        let events = std.mem.replace(mut desk.left, [])
+        for e in mitosis.host.Os.events(kq) { events.push(e) }
+        for e in events {
+            if e.what == .Timer {
+                let now = mitosis.host.Os.micros()
+                vm.poll_balloon(now)
+                if now >= next_metrics {
+                    let _ = vm.flush_metrics()
+                    next_metrics = now + METRICS_MS * 1000
+                }
+                armed = false
+                continue
+            }
+            if e.name == NAME_LISTENER { desk.accept(); continue }
+            for i in 0..desk.clients.len() { if desk.clients[i].name == e.name {
+                if !attend(mut vm, mut desk.clients[i], limit) { desk.dismiss(i) }
+                break
+            } }
+        }
+    }
+}
+
+/// `mitosis firecracker ARGUMENTS`. Returns the exit status, which is Firecracker's where that has one.
+pub fn main_with(args: [str]) -> u8
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } {
+    let got = orders(args) catch { mitosis.console.Failure { text } => {
+        std.sys.Stdio.eprintln("Error: $text")
+        return BAD_ARGUMENTS
+    } }
+    let .Some(o) = got else { return 0 }
+    // A client that hangs up must not take the machine along.
+    let _ = mitosis.host.Libc.signal(13, 1)
+    if o.filter_calls && !mitosis.host.Os.restrict_calls() {
+        std.sys.Stdio.eprintln("Cannot install seccomp filter")
+        return 1
+    }
+    let vm = blank(o.id)
+    vm.x86 = mitosis.host.Cpu.kind() == mitosis.host.X86
+    let env = mitosis.host.Libc.getenv(b"MITOSIS_ALLOW_INTERNAL_NETWORK\0")
+    vm.allow_internal = o.allow_internal || (env != 0 && mitosis.host.Libc.strcmp(env, b"1\0") == 0)
+    try {
+        vm.metadata_limit = o.metadata_limit ?? o.limit
+        if o.metadata != "" {
+            let data = std.sys.Fs.read(o.metadata) catch { _e => fail fault("Unable to read metadata") }
+            vm.metadata_write(data, false)?
+        }
+        vm.prepare(o) catch { Fault { text } => {
+            std.sys.Stdio.eprintln("Error: $text")
+            return if text.contains("unknown variant") { BAD_CONFIGURATION } else { 1 }
+        } }
+        if o.start is .Some(start) {
+            let now = mitosis.host.Os.micros()
+            if now > start { vm.metrics.startup = now - start }
+        }
+        if o.cpu_start is .Some(start) {
+            let clock: i32 = if mitosis.host.Os.numbers().internet[0] == 16 { 12 } else { 2 }
+            let at: [u64; 2] = [0, 0]
+            if mitosis.host.Libc.clock(clock, mut at) != 0 { fail fault("Cannot read process CPU clock.") }
+            let now = at[0] * 1000000 + at[1] / 1000
+            let delta = if now > start { now - start } else { 0 }
+            vm.metrics.cpu = std.num.min(0xffff_ffff_ffff_ffff - delta, o.parent_cpu) + delta
+        }
+        let listener: i32 = -1
+        if o.api {
+            if o.sock.len() > 100 { fail fault("The path of the API socket is too long: ${o.sock}") }
+            let .Some(fd) = mitosis.sock.listen_file(o.sock) else { fail fault("Failed to open the API socket at: ${o.sock}. Check that it is not already used.") }
+            listener = fd
+        }
+        if o.config != "" {
+            let text = std.sys.Fs.read(o.config) catch { _e => fail fault("Unable to open or read from the configuration file") }
+            vm.configure(text) catch { Fault { text: why } => {
+                std.sys.Stdio.eprintln("Error: $why")
+                return 1
+            } }
+        }
+        let end = try serve(mut vm, listener, o.limit)
+        if vm.terminal is .Some(saved) { let _ = mitosis.host.Libc.tcsetattr(0, 0, saved) }
+        let _ = vm.flush_metrics()
+        end?
+        vm.say(1692u64, 3, if vm.fatal { "Mitosis exits with an error" } else { "Mitosis exits: the guest is off" })
+        if vm.fatal { 1 } else { 0 }
+    } catch {
+        Fault { text } => {
+            std.sys.Stdio.eprintln("Error: $text")
+            1
+        }
+        mitosis.console.Failure { text } => {
+            std.sys.Stdio.eprintln("Error: $text")
+            1
+        }
+    }
+}
+
+test "the command line gets the root drive, before what is for init" {
+    let d = Drive { drive_id: "r", partuuid: .None, is_root_device: true, cache_type: "Unsafe", is_read_only: true, path_on_host: "", io_engine: "Sync" }
+    assert command_line(Source { boot_args: .Some("console=ttyS0 -- -i x") }, [d.clone()], false) == "console=ttyS0 pci=off root=/dev/vda ro earlycon=uart,mmio,0x40002000 -- -i x"
+    assert command_line(Source { boot_args: .Some("") }, [], false) == "pci=off earlycon=uart,mmio,0x40002000"
+    assert command_line(Source {}, [], true) == "$DEFAULT_ARGS pci=off"
+    assert command_line(Source {}, [], false) == "$DEFAULT_ARGS pci=off earlycon=uart,mmio,0x40002000"
+    d.partuuid = .Some("ab-01")
+    d.is_read_only = false
+    assert command_line(Source { boot_args: .Some("a") }, [d], false) == "a pci=off root=PARTUUID=ab-01 rw earlycon=uart,mmio,0x40002000"
+}
+
+test "dates in the log" {
+    assert date(0, 5) == "1970-01-01T00:00:00.000000005"
+    assert date(951_782_400, 0) == "2000-02-29T00:00:00.000000000"
+    assert date(1_798_303_767, 0) == "2026-12-26T16:49:27.000000000"
+}

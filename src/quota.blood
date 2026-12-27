@@ -1,0 +1,36 @@
+namespace mitosis.serve
+
+@derive(std.Json)
+priv struct Limits { machines: u64 = 8, ttl_s: u64 = 900, snapshots: u64 = 8 }
+
+/// The request process owns this record lock until it commits or rolls back.
+/// A replacement listener and the old workers see the same inode.
+priv fn reserve(agent: bool, saving: bool, count: u64, ttl: u64) -> i32
+    needs { std.sys.Fs, mitosis.host.Host } fails { mitosis.http.Wrong } {
+    if !agent { return -1 }
+    let fd = mitosis.outside.open("mcp.lock", .Appending) catch { e => fail failed(e) }
+    let keep = false
+    defer { if !keep { let _ = mitosis.host.Libc.close(fd) } }
+    if !mitosis.host.Os.claim(fd) { fail wrong(409, "another agent is creating or saving, try again") }
+    let l = Limits {}
+    if std.sys.Fs.exists("mcp.json") ?? true {
+        let .Some(config) = read_json<Limits>("mcp.json") else { fail wrong(500, "cannot read mcp.json") }
+        l = config
+    }
+    let folder = if saving { "snapshots" } else { "machines" }
+    let files = std.sys.Fs.list(folder) catch { _e => fail wrong(500, "cannot count $folder") }
+    let used: u64 = 0
+    for f in files {
+        if !good_name(f.name) { continue }
+        if !saving { let _ = look(f.name) }
+        if std.sys.Fs.exists("$folder/${f.name}") ?? true { used += 1 }
+    }
+    if saving {
+        if used >= l.snapshots { fail wrong(409, "snapshot limit reached") }
+    } else {
+        if ttl == 0 || ttl > l.ttl_s { fail wrong(400, "ttl_s exceeds the configured limit") }
+        if count > l.machines || used > l.machines - count { fail wrong(409, "machine limit reached") }
+    }
+    keep = true
+    fd
+}

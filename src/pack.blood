@@ -1,0 +1,153 @@
+/// What of a folder goes into a machine, and what stays behind.
+namespace mitosis.pack
+
+priv fn bad(text: str) -> mitosis.console.Failure { mitosis.reach.bad(text) }
+
+pub struct Pack {
+    /// Paths within the folder.
+    pub files: Vec<str> = []
+    pub bytes: u64 = 0
+    /// Names that look like secrets.
+    pub explicit: Vec<str> = []
+    pub secret: Vec<str> = []
+    pub ignored: Vec<str> = []
+    /// Folders with a git of their own, and what is neither a file nor a link.
+    pub odd: Vec<str> = []
+    /// The folder is the top of a git repository that has commits.
+    pub git: bool = false
+    pub head: str = ""
+    pub branch: str = ""
+    /// Why the old commits stay behind, if they do.
+    pub no_history: str = ""
+}
+
+/// The output of a program, or `.None` if it failed. Nothing secret may be in `words`: other users can see them.
+pub fn ask(words: Vec<str>, dir: str) -> Option<Vec<u8>> needs { std.sys.Process } {
+    let argv: Vec<str> = []
+    if words[0] == "git" {
+        argv.append_cloned(["env", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1", "GIT_NO_REPLACE_OBJECTS=1", "GIT_ALLOW_PROTOCOL=file", "git", "--no-pager", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "credential.helper=", "-c", "core.pager=cat", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "submodule.recurse=false", "-c", "fetch.recurseSubmodules=false"])
+        for i in 1..words.len() { argv.push(words[i].clone()) }
+    } else { argv = words.clone() }
+    let c = std.sys.argv_command(argv)
+    std.sys.in_dir(mut c, dir)
+    c.stdout = .Capture
+    // Only ssh has something to say to a person.
+    c.stderr = if words[0] == "ssh" { .Inherit } else { .Null }
+    let r = std.sys.run_bytes(c, 512 << 20) catch { _e => return .None }
+    if r.status == (.Code { code: 0 }) && !r.truncated { .Some(r.stdout) } else { .None }
+}
+
+pub fn line(words: Vec<str>, dir: str) -> str needs { std.sys.Process } {
+    let .Some(out) = ask(words, dir) else { return "" }
+    std.text.from_utf8_lossy(out).trim().clone()
+}
+
+/// Paths that end in a zero byte, as git prints them.
+priv fn paths(out: Option<Vec<u8>>) -> Vec<str> {
+    let list: Vec<str> = []
+    let .Some(out) = out else { return list }
+    for p in std.text.from_utf8_lossy(out).split("\0") { if p != "" { list.push(p.clone()) } }
+    list
+}
+
+priv fn list(git: Vec<str>, folder: str, more: Vec<str>) -> Vec<str> needs { std.sys.Process } {
+    let words = git.clone()
+    words.append_cloned(more)
+    paths(ask(words, folder))
+}
+
+/// Does this look like a file for keys and passwords? Only the name is read.
+pub fn secret(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    let name = ""
+    for part in low.split("/") {
+        if name == ".ssh" || name == ".aws" || name == ".gnupg" || name == ".kube" { return true }
+        name = part.clone()
+    }
+    if name == ".env" || name == ".envrc" || name.starts_with(".env.") { return !(name.ends_with(".example") || name.ends_with(".sample") || name.ends_with(".template")) }
+    for end in [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".tfstate", ".tfstate.backup", ".ppk", ".env"] { if name.ends_with(end) { return true } }
+    for whole in [".npmrc", ".pypirc", ".netrc", ".git-credentials", "credentials.json", ".credentials.json", "auth.json", "secrets.json", "secrets.yml", "secrets.yaml", ".dev.vars"] { if name == whole { return true } }
+    if low.ends_with(".docker/config.json") { return true }
+    if name.starts_with("service-account") && name.ends_with(".json") { return true }
+    for key in ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"] { if name.starts_with(key) && !name.ends_with(".pub") { return true } }
+    false
+}
+
+/// Everything in a folder within `top`, for `--include`.
+priv fn walk(top: str, path: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let none: Vec<std.sys.DirEntry> = []
+    for e in std.sys.Fs.list("$top/$path") catch { _e => none } {
+        if e.name == ".git" { continue }
+        if e.kind == .Dir { walk(top, "$path/${e.name}", mut out) } else { out.push("$path/${e.name}") }
+    }
+}
+
+/// Looks at `folder` without changing it. `side` is an empty git repository, which reads .gitignore for folders without one.
+pub fn look(folder: str, side: str, include: Vec<str>, history: bool) -> Pack
+    needs { std.sys.Process, std.sys.Fs } fails { mitosis.console.Failure } {
+    let p = Pack {}
+    let info = line(["git", "rev-parse", "--show-toplevel", "--is-shallow-repository"], folder)
+    let inside = info != ""
+    let git: Vec<str> = if inside { ["git"] } else { ["git", "--git-dir", side.clone(), "--work-tree", folder.clone()] }
+    let all = list(git, folder, ["ls-files", "-z", "-co", "--exclude-standard"])
+    p.ignored = list(git, folder, ["ls-files", "-z", "-o", "-i", "--exclude-standard"])
+    let wanted: Vec<str> = []
+    for i in include {
+        let path = if i.starts_with("./") { i[2..].clone() } else if i.ends_with("/") { i[..i.len() - 1].clone() } else { i.clone() }
+        if path.starts_with("/") || path == ".." || path.starts_with("../") || path.contains("/..") { fail bad("--include takes a path inside the folder, not $i") }
+        let s = std.sys.Fs.stat("$folder/$path") catch { _e => fail bad("there is no $path in $folder") }
+        if s.kind == .Dir { walk(folder, path, mut wanted) } else { wanted.push(path) }
+    }
+    let seen: Set<str> = Set.new()
+    for w in wanted { if seen.insert(w.clone()) { p.files.push(w.clone()) } }
+    for f in all {
+        if seen.contains(f) { continue }
+        let _ = seen.insert(f.clone())
+        if secret(f) { p.secret.push(f.clone()) } else { p.files.push(f.clone()) }
+    }
+    let good: Vec<str> = []
+    for f in p.files {
+        // What git knows may have been deleted, which is a change like any other.
+        let s = std.sys.Fs.stat("$folder/$f") catch { _e => continue }
+        if s.kind == .File || s.kind == .Symlink {
+            p.bytes += s.len
+            good.push(f.clone())
+        } else { p.odd.push(f.clone()) }
+    }
+    for f in good { if wanted.contains(f) { p.explicit.push(if secret(f) { "$f (looks secret)" } else { f.clone() }) } }
+    let ignored: Vec<str> = []
+    for f in p.ignored { if !seen.contains(f) { ignored.push(f.clone()) } }
+    p.ignored = ignored
+    p.files = good
+    if !inside { return p }
+    let top = info[..info.rfind("\n") ?? 0].clone()
+    p.head = line(["git", "rev-parse", "--verify", "-q", "HEAD"], folder)
+    p.git = top == folder && p.head != ""
+    if top != folder { p.no_history = "this is only a part of the repository $top" } else if p.head == "" { p.no_history = "there are no commits yet" }
+    if !p.git { return p }
+    p.branch = line(["git", "symbolic-ref", "-q", "--short", "HEAD"], folder)
+    if !info.ends_with("\nfalse") { p.no_history = "it is a shallow clone" } else if !history {
+        let scan = ask(["git", "log", "--no-ext-diff", "--no-textconv", "-z", "--format=", "--name-only", "HEAD"], folder)
+        if scan is .None { p.no_history = "could not check old commits" }
+        for f in paths(scan) {
+            if secret(f) { p.no_history = "$f is in old commits (--history takes them along)"; break }
+        }
+    }
+    p
+}
+
+/// Puts files into a tar archive.
+pub fn tar(folder: str, files: Vec<str>, list: str, to: str) needs { std.sys.Process, mitosis.host.Host } fails { mitosis.console.Failure } {
+    let b = std.bytes.Bytes.new()
+    // With "./" in front, no name can look like an option.
+    for f in files { b.push_str("./$f\0") }
+    mitosis.outside.save(list, b.view_of())?
+    // Without this, macOS adds files of its own.
+    if ask(["env", "COPYFILE_DISABLE=1", "tar", "--null", "-cf", to.clone(), "-T", list.clone()], folder) is .None { fail bad("tar could not pack $folder: did a file change meanwhile?") }
+    mitosis.outside.unlink(list)?
+}
+
+test "names that look like secrets" {
+    for s in [".env", "a/.env.local", "prod.env", "deploy/id_rsa", "x.PEM", ".ssh/config", "a/.aws/b/c", "service-account-1.json", ".npmrc"] { assert secret(s) }
+    for s in [".env.example", "environment.ts", "id_rsa.pub", "keys.ts", "src/key.blood", "ssh/config", "package.json"] { assert !secret(s) }
+}

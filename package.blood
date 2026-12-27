@@ -1,0 +1,14 @@
+/// Mitosis: a small virtual machine monitor whose machines can be forked while they run.
+Package {
+    name: "mitosis"
+    toolchain: "0.0.23"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Scheduler, .Process]
+    ffi: .Some { value: Ffi {
+        symbols: ["mprotect", "flock", "madvise", "sendmsg", "getenv", "strcmp", "pthread_self", "setenv", "execvp", "openpty", "hv_*", "os_release", "mmap", "memcpy", "memmove", "kill", "unlink", "link", "poll", "read", "write", "pipe", "tcgetattr", "tcsetattr", "cfmakeraw", "isatty", "arc4random_buf", "pwrite", "time", "socket", "connect", "bind", "listen", "accept", "shutdown", "setsockopt", "getsockopt", "fcntl", "kqueue", "kevent", "__error", "pread", "fsync", "lseek", "clonefile", "open", "ftruncate", "close", "fork", "getpid", "_exit", "alarm", "wait", "proc_pid_rusage", "mach_absolute_time", "fclonefileat", "task_self_trap", "mach_vm_page_range_query", "getsockname", "openat", "task_info", "memcmp", "munmap", "umask",
+            // Only the agent, which runs in the guest, uses these.
+            "accept4", "pipe2", "dup2", "setsid", "chdir", "execvpe", "waitpid", "signal", "syscall", "clock_gettime", "clock_settime", "mkdir", "fchmod", "rename", "renameat2", "renamex_np", "fstat", "setuid", "setgid", "setgroups", "lchown", "fchown", "stat", "lstat", "mount",
+            // Linux hosts.
+            "mitosis_sigsys", "abort", "clearenv", "strerror_r", "realpath", "uname", "getsid", "setns", "getrlimit", "setrlimit", "unshare", "umount2", "rmdir", "chroot", "chmod", "chown", "mknod", "execve", "if_nametoindex", "sysconf", "__errno_location", "getrandom", "ioctl", "copy_file_range", "epoll_create1", "epoll_ctl", "epoll_wait", "timerfd_create", "timerfd_settime", "gettid", "pthread_sigmask", "sigtimedwait"]
+        macos: Link { frameworks: ["Hypervisor"] }
+    } }
+}

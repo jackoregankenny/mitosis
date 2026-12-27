@@ -1,0 +1,56 @@
+/// Machines with more or less memory than the first. How much a machine can have is settled when its kernel starts, so
+/// each size has a snapshot of its own, `base-4096` for 4096 MB, which is booted when it is first asked for.
+namespace mitosis.serve
+
+priv const LEAST_MB: u64 = 128
+priv const MOST_MB: u64 = 32768
+
+/// Keeps in boot/ what is needed to boot another machine like the first.
+pub fn keep_boot(image: mitosis.machine.Boot, disk: str, prompt: str) needs { std.sys.Fs, mitosis.host.Host } fails { mitosis.console.Failure } {
+    if std.sys.Fs.exists("boot") ?? false { return }
+    let guard = mitosis.pool.draft()?
+    defer { let _ = mitosis.host.Libc.close(guard) }
+    let to = "making/${fresh()}"
+    mitosis.outside.folder(to)?
+    mitosis.outside.save("$to/kernel", image.kernel.bytes)?
+    mitosis.outside.save("$to/initrd", image.initrd)?
+    mitosis.outside.save("$to/cmdline", std.bytes.of_str(image.cmdline))?
+    mitosis.outside.save("$to/prompt", std.bytes.of_str(prompt))?
+    if disk != "" { mitosis.outside.clone_file(disk, "$to/disk")? }
+    if !mitosis.outside.rename(to, "boot")? { fail mitosis.console.Failure { text: "cannot make the folder boot" } }
+}
+
+/// The name of the first snapshot for machines of `mb` MB. Boots one if there is none yet.
+priv fn sized(mb: u64, client: i32, wait_s: u64) -> str
+    needs { std.tasks.Tasks, std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.http.Wrong } {
+    if mb < LEAST_MB || mb > MOST_MB { fail wrong(400, "memory_mb must be from $LEAST_MB to $MOST_MB") }
+    let base = mitosis.keeper.hold("snapshots/base", "base") catch { e => fail failed(e) }
+    for fd in [base.memory, base.disk] { if fd >= 0 { let _ = mitosis.host.Libc.close(fd) } }
+    if base.frozen.ram == mb << 20 { return "base" }
+    let name = "base-$mb"
+    if std.sys.Fs.exists("sizes/$name/state") ?? false { return name }
+    if !(std.sys.Fs.exists("boot") ?? false) { fail wrong(409, "only ${base.frozen.ram >> 20} MB machines can be made here until the server has been started once with KERNEL and INITRD") }
+    let none: Vec<u8> = []
+    let kernel = mitosis.kernel.open(std.sys.Fs.read("boot/kernel") catch { _e => none.clone() }) catch { _e => fail wrong(500, "boot/kernel is damaged") }
+    let image = mitosis.machine.Boot {
+        kernel, cpus: base.frozen.count(), initrd: std.sys.Fs.read("boot/initrd") catch { _e => none.clone() }
+        cmdline: std.sys.Fs.read_text("boot/cmdline") catch { _e => "" }, ram: mb << 20
+    }
+    if !image.fits() { fail wrong(400, "the kernel does not fit in $mb MB") }
+    let guard = mitosis.pool.draft() catch { e => fail failed(e) }
+    defer { let _ = mitosis.host.Libc.close(guard) }
+    let (seat, launch) = mitosis.pool.room(1, image.booting(), wait_s) catch { e => fail wrong(503, e.text) }
+    let disk = if std.sys.Fs.exists("boot/disk") ?? false { "boot/disk" } else { "" }
+    let done = try found_as(image, disk, std.sys.Fs.read_text("boot/prompt") catch { _e => "" }, name, [client, guard], launch, seat)
+    let _ = mitosis.host.Libc.close(launch)
+    if seat >= 0 { let _ = mitosis.host.Libc.close(seat) }
+    // Someone else may have been faster.
+    if !(std.sys.Fs.exists("sizes/$name/state") ?? false) {
+        if done is .Err(e) { fail failed(e) }
+        fail wrong(500, "the snapshot $name could not be made")
+    }
+    name
+}
+
+/// About what the host needs to boot this: the kernel and what comes with it, unpacked, and the kernel's list of pages.
+priv fn mitosis.machine.Boot.booting(b: mitosis.machine.Boot) -> u64 { (160 << 20) + b.ram / 32 }

@@ -1,0 +1,30 @@
+/// Logins for the agents in machines. One lies in a machine's memory, so whatever copies the memory copies the login:
+/// forks have it, and so would a saved machine. Such machines are marked, and saving one takes an explicit word.
+/// The mark cannot be taken off, as nobody can tell what is still in the memory. It says nothing about logins that came
+/// some other way, like a variable of `exec` or a file.
+namespace mitosis.serve
+
+priv const LOGIN: str = "/dev/shm/mitosis-login"
+/// Other variables, which may be just as secret. They lie apart, so that they do not replace a login that was saved.
+priv const MORE: str = "/dev/shm/mitosis-more"
+
+/// Does the snapshot in `dir` hold a login?
+priv fn marked(dir: str) -> bool needs { std.sys.Fs } {
+    if read_json<Snapshot>("$dir/meta.json") is .Some(s) { s.login } else { false }
+}
+
+/// Did machine `id` get a login, or start from a snapshot that holds one?
+priv fn has_login(id: str) -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists("machines/$id/login") ?? true { return true }
+    if read_json<mitosis.keeper.Meta>("machines/$id/meta.json") is .Some(m) { m.login } else { true }
+}
+
+/// Marks a machine, which comes before it is given the login. The file is empty.
+priv fn mark(id: str) needs { std.sys.Fs, mitosis.host.Host } fails { mitosis.http.Wrong } {
+    if has_login(id) { return }
+    mitosis.outside.save("machines/$id/login", []) catch { e => fail failed(e) }
+}
+
+priv fn may_keep(id: str, yes: bool) needs { std.sys.Fs } fails { mitosis.http.Wrong } {
+    if !yes && has_login(id) { fail wrong(409, "this machine holds a login, and everybody who can start the saved machine could use it. If you want that, add \"keep_login\": true") }
+}

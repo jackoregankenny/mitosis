@@ -1,0 +1,136 @@
+namespace mitosis.mcp
+
+@derive(std.Json)
+priv struct Update { output: str = "", running: bool = false, exit_code: Option<u64> = .None }
+
+priv struct Shell { tail: Vec<u8> = [], id: str, fd: i32, inbox: mitosis.wire.Inbox }
+
+priv fn frame(fd: i32, kind: u8, data: [u8]) -> bool needs { mitosis.host.Host } {
+    let b = std.bytes.Bytes.new()
+    mitosis.wire.push(mut b, kind, data)
+    mitosis.http.send(fd, b.view_of())
+}
+
+priv fn open_shell(dir: str, id: str, cmd: Vec<str>) -> Shell needs { mitosis.host.Host, std.sys.Fs } fails { mitosis.console.Failure } {
+    if !mitosis.serve.good_name(id) { fail error("expected a machine id") }
+    let (vars, cwd) = if cmd.len() == 0 { mitosis.serve.shell_setup(dir, id, env(dir, id)?) } else { (["TERM=xterm-256color"].to_vec(), "/root") }
+    let e = mitosis.wire.Exec { cmd: if cmd.len() == 0 { ["sh", "-i"] } else { cmd.clone() }, env: vars, cwd, timeout_ms: 0 }
+    let .Some(fd) = mitosis.sock.connect_file("$dir/machines/$id/agent") else { fail error("no running machine $id") }
+    mitosis.sock.patient(fd, 5)
+    if !frame(fd, 'y', std.bytes.of_str(std.json.encode(e))) {
+        let _ = mitosis.host.Libc.close(fd)
+        fail mitosis.reach.bad("cannot reach guest")
+    }
+    Shell { id: id.clone(), fd, inbox: mitosis.wire.Inbox.new() }
+}
+
+priv fn Shell.receive(mut s: Shell) -> bool needs { mitosis.host.Host } {
+    let buf: [u8; 8192] = [0; 8192]
+    let n = mitosis.host.Libc.read(s.fd, mut buf)
+    if n <= 0 { return false }
+    s.inbox.add(buf[..n.to_u64()])
+    true
+}
+
+priv fn refused_shell(body: [u8]) -> str {
+    if std.text.from_utf8_lossy(body) == "guest needs PID namespaces" { return "guest needs PID namespaces" }
+    "guest refused terminal"
+}
+
+pub fn shell(dir: str, id: str, cmd: Vec<str>) -> u8 needs { mitosis.host.Host, std.sys.Fs } fails { mitosis.console.Failure } {
+    let s = open_shell(dir, id, cmd)?
+    let screen = Screen { seq: std.bytes.Bytes.new() }
+    defer { let _ = mitosis.host.Libc.close(s.fd) }
+    let saved: [u64; 32] = [0; 32]
+    let tty = mitosis.host.Libc.tcgetattr(0, mut saved) == 0
+    if !tty && cmd.len() != 0 { fail mitosis.reach.bad("sign-in requires a terminal") }
+    if tty {
+        let raw = saved
+        mitosis.host.Libc.cfmakeraw(mut raw)
+        if mitosis.host.Libc.tcsetattr(0, 0, raw) != 0 { fail mitosis.reach.bad("cannot protect terminal input") }
+    }
+    defer { if tty { let _ = mitosis.host.Libc.tcsetattr(0, 0, saved) } }
+    let last: u64 = 0
+    let input: u64 = 1 << 32
+    let buf: [u8; 4096] = [0; 4096]
+    while true {
+        let size: [u64; 1] = [0]
+        if tty && mitosis.host.Libc.window(0, if mitosis.host.Os.numbers().child_signal == 20 { 0x40087468 } else { 0x5413 }, mut size) == 0 && size[0] != last {
+            last = size[0]
+            let b = std.bytes.Bytes.new()
+            b.push_u64_le(last)
+            if !frame(s.fd, 's', b.view_of()) { break }
+        }
+        let p = [input, s.fd.to_u64() | (1 << 32)]
+        if mitosis.host.Libc.poll(mut p, 2, 100) < 0 { continue }
+        if p[0] >> 48 != 0 {
+            let n = mitosis.host.Libc.read(0, mut buf)
+            if n <= 0 { input = 0xffff_ffff; let _ = frame(s.fd, 'i', [4]) }
+            else {
+                for i in 0..n.to_u64() { if cmd.len() != 0 && buf[i] == 3 { return 130 } }
+                if !frame(s.fd, 'i', buf[..n.to_u64()]) { break }
+            }
+        }
+        if p[1] >> 48 != 0 {
+            if !s.receive() { break }
+            while s.inbox.next() is .Some(f) {
+                if f.kind == 'x' && f.body.len() == 1 { return f.body[0] }
+                if f.kind == 'b' { let _ = mitosis.http.send(2, b"input is full\r\n") }
+                if f.kind == 'f' { fail error(refused_shell(f.body)) }
+                if f.kind == 'o' && !mitosis.http.send(1, display(mut screen, f.body)) { return 1 }
+            }
+            if s.inbox.broken { break }
+        }
+    }
+    fail mitosis.reach.bad("terminal disconnected")
+}
+
+/// Keep unread frames on the socket so a noisy program waits for the next read.
+priv fn session(mut input: Input, dir: str, a: Args, mut sessions: Vec<Shell>) -> str needs { mitosis.host.Host, std.sys.Fs } fails { mitosis.console.Failure } {
+    let i = sessions.len()
+    for j in 0..sessions.len() { if sessions[j].id == a.id { i = j } }
+    if a.action == "start" {
+        if i < sessions.len() { fail error("shell already open") }
+        if i >= 16 { fail error("stop a shell first") }
+        sessions.push(open_shell(dir, a.id, [])?)
+    } else if i == sessions.len() { fail error("start a shell first") }
+    if a.action == "stop" {
+        let _ = mitosis.host.Libc.close(sessions[i].fd)
+        let _ = try sessions.remove(i)
+        return std.json.encode(Update {})
+    }
+    let fd = sessions[i].fd
+    if a.action == "send" {
+        let .Some(data) = a.text else { fail error("send needs text") }
+        if data.len() > 32768 { fail error("input is full, send at most 32768 bytes") }
+        if !frame(fd, 'i', std.bytes.of_str(data)) { fail error("shell disconnected, use stop") }
+    } else if a.action != "start" && a.action != "read" { fail error("use start, send, read or stop") }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(sessions[i].tail)
+    let ended = false
+    let code: Option<u64> = .None
+    while out.len() < 1024 {
+        if sessions[i].inbox.next() is .Some(f) {
+            if f.kind == 'o' { out.push_bytes(f.body) }
+            else if f.kind == 'x' && f.body.len() == 1 { ended = true; code = .Some(f.body[0].to_u64()); break }
+            else if f.kind == 'f' {
+                let why = refused_shell(f.body)
+                let _ = mitosis.host.Libc.close(fd)
+                let _ = try sessions.remove(i)
+                fail error(why)
+            }
+            else if f.kind == 'b' { fail error("input is full") }
+            else { ended = true; break }
+        } else {
+            if !ready(mut input, fd, if out.len() == sessions[i].tail.len() { 250 } else { 20 })? { break }
+            if sessions[i].inbox.broken || !sessions[i].receive() { ended = true; break }
+        }
+    }
+    let n = if ended { out.len() } else { mitosis.serve.whole(out.view_of()) }
+    sessions[i].tail = std.slice.to_vec(out.view_of()[n..])
+    if ended {
+        let _ = mitosis.host.Libc.close(fd)
+        let _ = try sessions.remove(i)
+    }
+    std.json.encode(Update { output: std.text.from_utf8_lossy(out.view_of()[..n]), running: !ended, exit_code: code })
+}

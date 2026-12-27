@@ -1,0 +1,199 @@
+/// What the vsock does with a guest that is wrong, or hostile.
+namespace mitosis.vsock_tests
+
+priv const SIZE: u64 = 1_048_576
+priv const BASE: u64 = 0x4000_0000
+/// Where each buffer of the transmit queue is. Those of the receive queue follow.
+priv const SAID: u64 = 65536
+priv const ROOM: u64 = 4096
+
+priv fn put(r: mitosis.virtio.Ram, at: u64, value: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(r.host + at).write_at(0, value) }
+
+priv fn roll(mut x: u64) -> u64 {
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x
+}
+
+/// Resets the device and sets up its three queues of eight.
+priv fn start(mut v: mitosis.vsock.Vsock, r: mitosis.virtio.Ram) needs { mitosis.host.Host } {
+    let _ = v.device.write(0x070, 0, r)
+    v.drop_all()
+    for (reg, value) in [(0x024u64, 1u64), (0x020, 1), (0x070, 0xb), (0x070, 0xf)] { let _ = v.device.write(reg, value, r) }
+    for q in 0..3u64 {
+        let at = BASE + q * 16384
+        for (reg, value) in [(0x030u64, q), (0x038, 8), (0x080, at), (0x090, at + 4096), (0x0a0, at + 8192), (0x044, 1)] { let _ = v.device.write(reg, value, r) }
+    }
+}
+
+/// Offers entry `slot` of queue `q`, which is `len` bytes at `at`.
+priv fn offer(v: mitosis.vsock.Vsock, r: mitosis.virtio.Ram, q: u64, slot: u64, at: u64, len: u64, write: bool) needs { std.Unsafe } {
+    let table = q * 16384
+    put(r, table + slot * 16, at)
+    put(r, table + slot * 16 + 8, len | (if write { 2u64 << 32 } else { 0 }))
+    let avail = std.ffi.MutPtr.from_raw<u16>(r.host + table + 4096)
+    let next = v.device.queues[q].taken
+    avail.write_at(2 + next.to_u64() % 8, slot.to_u16())
+    avail.write_at(1, std.u16.wrapping_add(next, 1))
+}
+
+/// The head of a packet, in buffer `slot`.
+priv fn say(r: mitosis.virtio.Ram, slot: u64, guest_port: u64, host_port: u64, len: u64, op: u64, room: u64) needs { std.Unsafe } {
+    let at = SAID + slot * ROOM
+    put(r, at, 3)
+    put(r, at + 8, 2)
+    put(r, at + 16, guest_port | (host_port << 32))
+    put(r, at + 24, len | (1 << 32) | (op << 48))
+    put(r, at + 32, room << 32)
+    std.ffi.MutPtr.from_raw<u32>(r.host + at + 40).write_at(0, 0)
+}
+
+/// The operation of the next packet for the guest, or 0. A buffer that stayed empty the last time may have been filled since.
+priv fn hear(mut v: mitosis.vsock.Vsock, r: mitosis.virtio.Ram) -> u64 needs { mitosis.host.Host, std.Unsafe } {
+    let at = SAID + 8 * ROOM
+    let head = std.ffi.MutPtr.from_raw<u64>(r.host + at + 24)
+    if head.read_at(0) == 0 {
+        offer(v, r, 0, 0, BASE + at, ROOM, true)
+        v.work(0, r)
+    }
+    let op = head.read_at(0) >> 48
+    head.write_at(0, 0)
+    op
+}
+
+priv fn place(name: str) -> str needs { mitosis.host.Host } { "/tmp/mitosis-$name-${mitosis.host.Libc.pid()}" }
+
+test "a guest that sends more than it may loses the connection" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, std.Unsafe } {
+        let path = place("greedy")
+        let r = mitosis.virtio.Ram { host: mitosis.host.guest_memory(SIZE)?, base: BASE, size: SIZE }
+        let v = mitosis.vsock.Vsock.new(3, path) ?? mitosis.vsock.Vsock.blank()
+        let friend = mitosis.sock.listen_file("${path}_53") ?? -1
+        assert v.kq >= 0 && friend >= 0
+        start(mut v, r)
+        // Nobody serves 54, and port numbers that the host gives out itself are not for asking.
+        for port in [54u64, 1 << 30] {
+            say(r, 0, 1000, port, 0, 1, 65536)
+            offer(v, r, 1, 0, BASE + SAID, 44, false)
+            v.work(1, r)
+            assert hear(mut v, r) == 3
+        }
+        say(r, 0, 1000, 53, 0, 1, 65536)
+        offer(v, r, 1, 0, BASE + SAID, 44, false)
+        v.work(1, r)
+        assert hear(mut v, r) == 2
+        // The program on the host never reads, so all of this stays here.
+        let ended = false
+        for _i in 0..2000u64 {
+            say(r, 0, 1000, 53, ROOM - 44, 5, 65536)
+            offer(v, r, 1, 0, BASE + SAID, ROOM, false)
+            v.work(1, r)
+            assert v.device.live()
+            if hear(mut v, r) == 3 {
+                ended = true
+                break
+            }
+        }
+        assert ended
+        let _ = try mitosis.outside.unlink(path)
+        let _ = try mitosis.outside.unlink("${path}_53")
+    }
+}
+
+test "a program that is early for a copy gets no port that the original gave out" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, std.Unsafe } {
+        let r = mitosis.virtio.Ram { host: mitosis.host.guest_memory(SIZE)?, base: BASE, size: SIZE }
+        let ports: Vec<u64> = []
+        let frozen = std.bytes.Bytes.new()
+        for name in ["first", "copy"] {
+            let path = place(name)
+            let v = mitosis.vsock.Vsock.new(3, path) ?? mitosis.vsock.Vsock.blank()
+            assert v.kq >= 0
+            if name == "first" {
+                start(mut v, r)
+                v.freeze(mut frozen)
+            } else {
+                let saved = std.bytes.Reader.new(frozen.view_of())
+                assert v.thaw(mut saved, r).is_some()
+            }
+            // It calls before the guest can have heard that it is a copy.
+            let caller = mitosis.sock.reach_file(path) ?? -1
+            assert caller >= 0 && mitosis.http.send(caller, b"CONNECT 52\n")
+            for _i in 0..3u64 { v.wake(r) }
+            if name == "copy" {
+                offer(v, r, 2, 0, BASE + SAID, 8, true)
+                v.wake(r)
+                v.work(2, r)
+            }
+            assert hear(mut v, r) == 1
+            ports.push(std.ffi.Ptr.from_raw<u64>(r.host + SAID + 8 * ROOM + 16).read_at(0) & 0xffff_ffff)
+            let _ = mitosis.host.Libc.close(caller)
+            v.drop_all()
+            v.close()
+        }
+        assert ports[0] >= 1 << 30 && ports[1] >= 1 << 30 && ports[0] != ports[1]
+    }
+}
+
+test "a packet longer than its buffer stops the device, not the host" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, std.Unsafe } {
+        let r = mitosis.virtio.Ram { host: mitosis.host.guest_memory(SIZE)?, base: BASE, size: SIZE }
+        let v = mitosis.vsock.Vsock.blank()
+        for (len, size) in [(100u64, 44u64), (0xffff_ffff, 4096), (0, 43), (0, 0)] {
+            start(mut v, r)
+            assert v.device.live()
+            say(r, 0, 1, 2, len, 5, 0)
+            offer(v, r, 1, 0, BASE + SAID, size, false)
+            v.work(1, r)
+            assert !v.device.live()
+        }
+    }
+}
+
+test "fifty thousand damaged vsock packets, with programs at the other end" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, std.Unsafe } {
+        let path = place("noise")
+        let r = mitosis.virtio.Ram { host: mitosis.host.guest_memory(SIZE)?, base: BASE, size: SIZE }
+        let v = mitosis.vsock.Vsock.new(3, path) ?? mitosis.vsock.Vsock.blank()
+        let friend = mitosis.sock.listen_file("${path}_2") ?? -1
+        assert v.kq >= 0 && friend >= 0
+        let x: u64 = 0xfeed_f00d_cafe
+        let friends: Vec<i32> = []
+        let served: u64 = 0
+        for _turn in 0..50_000u64 {
+            if !v.device.live() { start(mut v, r) }
+            let slot = roll(mut x) % 8
+            let wild = roll(mut x) % 200 == 0
+            let len = if wild { roll(mut x) & 0xffff_ffff } else { roll(mut x) % 3000 }
+            say(r, slot, roll(mut x) % 4, if roll(mut x) % 3 == 0 { (1 << 30) + roll(mut x) % 4 } else { roll(mut x) % 4 }, len, if wild { roll(mut x) & 0xffff } else { roll(mut x) % 8 }, if wild { roll(mut x) & 0xffff_ffff } else { roll(mut x) % 9000 })
+            std.ffi.MutPtr.from_raw<u32>(r.host + SAID + slot * ROOM + 32).write_at(0, (roll(mut x) % 4).to_u32())
+            offer(v, r, 1, slot, if roll(mut x) % 300 == 0 { roll(mut x) } else { BASE + SAID + slot * ROOM }, if wild { roll(mut x) % 5000 } else { len + 44 }, false)
+            v.work(1, r)
+            if v.device.live() {
+                offer(v, r, 0, slot, BASE + SAID + (8 + slot) * ROOM, if wild { roll(mut x) % 60 } else { ROOM }, true)
+                v.work(0, r)
+            }
+            v.wake(r)
+            if v.device.live() { served += 1 }
+            if roll(mut x) % 16 == 0 && mitosis.sock.reach_file(path) is .Some(fd) {
+                let _ = mitosis.http.send(fd, b"CONNECT 2\nand more")
+                friends.push(fd)
+            }
+            while mitosis.sock.accept(friend) is .Some(fd) {
+                let _ = mitosis.http.send(fd, b"hello")
+                friends.push(fd)
+            }
+            while friends.len() > 20 {
+                let _ = mitosis.host.Libc.close(friends[0])
+                let _ = try friends.swap_remove(0)
+            }
+        }
+        assert served > 25_000
+        for fd in friends { let _ = mitosis.host.Libc.close(fd) }
+        v.drop_all()
+        v.close()
+        let _ = try mitosis.outside.unlink(path)
+        let _ = try mitosis.outside.unlink("${path}_2")
+    }
+}

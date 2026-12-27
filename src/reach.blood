@@ -1,0 +1,213 @@
+/// A client for a running server: it asks over the socket file api.sock in the current folder.
+namespace mitosis.reach
+
+pub fn bad(text: str) -> mitosis.console.Failure { mitosis.console.Failure { text: text.clone() } }
+
+@derive(std.Json)
+priv struct Said { error: str = "" }
+
+@derive(std.Json)
+priv struct Order { cmd: Vec<str>, stdin: str, stream: bool }
+
+pub struct Ran { pub code: u8, pub out: str, pub err: str }
+
+/// An answer on its way.
+priv struct Talk { fd: i32, body: mitosis.http.Body }
+
+/// The next piece of the answer, or `.None` at its end.
+priv fn Talk.more(mut t: Talk) -> Option<Vec<u8>> needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    let buf: [u8; 65536] = [0; 65536]
+    while true {
+        match t.body.take() {
+            .Piece { bytes } => return .Some(bytes)
+            .End => {
+                let _ = mitosis.host.Libc.close(t.fd)
+                return .None
+            }
+            .Bad => fail bad("the server makes no sense")
+            .Wait => {
+                let n = mitosis.host.Libc.read(t.fd, mut buf)
+                if n <= 0 { fail bad("the server stopped before it was done") }
+                t.body.add(buf[..n.to_u64()])
+            }
+        }
+    }
+    .None
+}
+
+priv fn Talk.all(mut t: Talk) -> Vec<u8> needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    let out = std.bytes.Bytes.new()
+    while t.more()? is .Some(b) {
+        if out.len() + b.len() > 16 << 20 { fail bad("server response too large") }
+        out.push_bytes(b)
+    }
+    out.into_vec()
+}
+
+/// Sends the head of a request, for a body of `length` bytes.
+priv fn open(method: str, path: str, length: u64) -> i32 needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    let .Some(fd) = mitosis.sock.connect_file("api.sock") else { fail bad("no server is running there. Start one with: mitosis serve DIR") }
+    if !mitosis.http.send(fd, std.bytes.of_str("$method /v1/$path HTTP/1.1\r\nHost: localhost\r\nContent-Length: $length\r\n\r\n")) { fail bad("the server does not listen") }
+    fd
+}
+
+/// The answer to a request. An error in it becomes a failure.
+priv fn heard(fd: i32, method: str) -> Talk needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    let got = std.bytes.Bytes.new()
+    let buf: [u8; 65536] = [0; 65536]
+    while true {
+        let a = mitosis.http.parse_answer(got.view_of(), method) catch { mitosis.http.Wrong { text, .. } => fail bad(text) }
+        if a is .Some(a) {
+            let t = Talk { fd, body: a.body.clone() }
+            if a.status < 300 { return t }
+            let text = t.all()?
+            let said = std.json.decode_bytes<Said>(text) catch { _e => Said {} }
+            fail bad(if said.error == "" { "the server answered ${a.status}" } else { said.error })
+        }
+        let n = mitosis.host.Libc.read(fd, mut buf)
+        if n <= 0 { break }
+        got.push_bytes(buf[..n.to_u64()])
+    }
+    fail bad("the server gave no answer")
+}
+
+pub fn call(method: str, path: str, body: str) -> Vec<u8> needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    let fd = open(method, path, body.len())?
+    if !mitosis.http.send(fd, std.bytes.of_str(body)) { fail bad("the server does not listen") }
+    let t = heard(fd, method)?
+    t.all()?
+}
+
+pub fn json(method: str, path: str, body: str) -> std.json.Value needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    std.json.Value.parse(std.text.from_utf8_lossy(call(method, path, body)?)) catch { _e => fail bad("the server makes no sense: is it another version?") }
+}
+
+/// A path, as it goes into an address.
+priv fn encoded(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '-' || c == '_' || c == '.' { out.push_byte(c) } else {
+            out.push_byte('%')
+            out.push_hex(c.to_u64(), 2, .Upper)
+        }
+    }
+    out.to_str() catch { _e => "" }
+}
+
+/// Puts a file of this computer into a machine.
+pub fn put(id: str, from: str, to: str) needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    let file = mitosis.outside.open(from, .Reading)?
+    defer { let _ = mitosis.host.Libc.close(file) }
+    let size = mitosis.host.Libc.seek(file, 0, 2)
+    let _ = mitosis.host.Libc.seek(file, 0, 0)
+    if size < 0 { fail bad("cannot read $from") }
+    let left = size.to_u64()
+    let fd = open("PUT", "machines/$id/files?path=${encoded(to)}&mode=600", left)?
+    let buf: [u8; 65536] = [0; 65536]
+    while left > 0 {
+        let n = mitosis.host.Libc.read(file, mut buf)
+        if n <= 0 { fail bad("$from became shorter") }
+        let piece = std.num.min(n.to_u64(), left)
+        // If the server gave up, its answer says why.
+        if !mitosis.http.send(fd, buf[..piece]) { break }
+        left -= piece
+    }
+    let t = heard(fd, "PUT")?
+    let _ = t.all()?
+}
+
+/// A file of a machine, of at most `most` bytes.
+pub fn get(id: str, path: str, most: u64) -> Vec<u8> needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    let t = heard(open("GET", "machines/$id/files?path=${encoded(path)}", 0)?, "GET")?
+    let out = std.bytes.Bytes.new()
+    while t.more()? is .Some(b) {
+        if out.len() + b.len() > most { fail bad("$path is larger than ${most >> 20} MB") }
+        out.push_bytes(b)
+    }
+    out.into_vec()
+}
+
+/// Text from a machine, without what could play tricks on a terminal.
+pub fn plain(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b = std.bytes.of_str(text)
+    for i in 0..b.len() {
+        let c = b[i]
+        // The second byte of U+0080 to U+009F, which some terminals obey as well.
+        let hidden = c >= 0x80 && c < 0xa0 && i > 0 && b[i - 1] == 0xc2
+        out.push_byte(if (c < 32 && c != '\n' && c != '\t') || c == 127 { '?' } else if hidden { 0xbf } else { c })
+    }
+    out.to_str() catch { _e => "" }
+}
+
+/// Runs a command as root in a machine, with `stdin`. If `show`, its output appears here line by line, each after `label`.
+pub fn run(id: str, cmd: Vec<str>, stdin: str, show: bool, label: str) -> Ran needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    let body = std.json.encode(Order { cmd: cmd.clone(), stdin: stdin.clone(), stream: true })
+    let fd = open("POST", "machines/$id/exec", body.len())?
+    if !mitosis.http.send(fd, std.bytes.of_str(body)) { fail bad("the server does not listen") }
+    let t = heard(fd, "POST")?
+    let held = std.bytes.Bytes.new()
+    let texts = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    let code: Option<u8> = .None
+    while t.more()? is .Some(piece) {
+        if held.len() + piece.len() > 8 << 20 { fail bad("command line too long") }
+        held.push_bytes(piece)
+        while whole_line(mut held) is .Some(l) {
+            let v = std.json.Value.parse(l) catch { _e => continue }
+            for (i, key) in [(0u64, "stdout"), (1u64, "stderr")] {
+                if text_in(v, key) is .Some(s) {
+                    if texts[0].len() + texts[1].len() + s.len() > 16 << 20 { fail bad("too much command output") }
+                    if s.len() > 4 << 20 || (show && texts[i].len() + s.len() > 4 << 20) { fail bad("command line too long") }
+                    texts[i].push_str(s)
+                    if show { while whole_line(mut texts[i]) is .Some(l) { say(i, "$label${plain(l)}\n") } }
+                }
+            }
+            if v.get_view("exit_code") is .Some(x) { code = .Some((x.as_u64() ?? 255).to_u8()) }
+        }
+    }
+    let out = std.text.from_utf8_lossy(texts[0].view_of())
+    let err = std.text.from_utf8_lossy(texts[1].view_of())
+    if show {
+        if out != "" { say(0, "$label${plain(out)}\n") }
+        if err != "" { say(1, "$label${plain(err)}\n") }
+    }
+    let .Some(code) = code else { fail bad("the machine stopped before the command did") }
+    Ran { code, out, err }
+}
+
+priv fn say(where_to: u64, text: str) needs { mitosis.host.Host } { let _ = mitosis.http.send(if where_to == 0 { 1 } else { 2 }, std.bytes.of_str(text)) }
+
+/// Takes the first line out of `held`, if all of it is there.
+priv fn whole_line(mut held: std.bytes.Bytes) -> Option<str> {
+    let n = held.len()
+    let at = std.bytes.find(held.view_of(), 0, n, b"\n")
+    if at == n { return .None }
+    let line = std.text.from_utf8_lossy(held.view_of()[..at])
+    held.consume(at + 1)
+    .Some(line)
+}
+
+pub fn text_in(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_str()
+}
+
+/// The text `key` of everything in the list `name`.
+pub fn each(v: std.json.Value, name: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(all) = v.get_view(name) else { return out }
+    for i in 0..all.len() { if all.at_view(i) is .Some(x) { out.push(text_in(x, key) ?? "") } }
+    out
+}
+
+pub fn number_in(v: std.json.Value, key: str) -> u64 {
+    let .Some(x) = v.get_view(key) else { return 0 }
+    x.as_u64() ?? 0
+}
+
+test "paths in addresses" { assert encoded("/a b/é&=%") == "/a%20b/%C3%A9%26%3D%25" }
+
+test "a machine cannot draw on the terminal" {
+    assert plain("a\x1b[2Jb\r\tc\n") == "a?[2Jb?\tc\n" && plain("é→") == "é→"
+}

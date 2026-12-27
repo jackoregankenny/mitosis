@@ -1,0 +1,133 @@
+/// A virtio disk over a file on the host.
+namespace mitosis.disk
+
+priv const SECTOR: u64 = 512
+priv const SEG_MAX: u64 = 1 << 2
+priv const READ_ONLY: u64 = 1 << 5
+priv const FLUSH: u64 = 1 << 9
+priv const OK: u8 = 0
+priv const IO_ERROR: u8 = 1
+priv const UNSUPPORTED: u8 = 2
+
+pub struct Disk {
+    pub device: mitosis.virtio.Device
+    pub fd: i32
+    /// In bytes, whole sectors only.
+    pub size: u64
+}
+
+pub fn Disk.new(fd: i32, size: u64) -> Disk { make(fd, size, SEG_MAX | FLUSH) }
+
+/// A disk that tells the guest it cannot be written to. `fd` need only be open for reading.
+pub fn Disk.read_only(fd: i32, size: u64) -> Disk { make(fd, size, SEG_MAX | FLUSH | READ_ONLY) }
+
+priv fn make(fd: i32, size: u64, features: u64) -> Disk {
+    let config = std.bytes.Bytes.new()
+    config.push_u64_le(size / SECTOR)
+    config.push_u32_le(0)
+    // A request also needs a header and a status.
+    config.push_u32_le(mitosis.virtio.MAX - 2)
+    Disk { device: mitosis.virtio.Device.new(2, features, 0, 1, config.into_vec()), fd, size: size / SECTOR * SECTOR }
+}
+
+priv fn move_all(fd: i32, p: mitosis.virtio.Part, offset: u64, read: bool) -> bool needs { mitosis.host.Host } {
+    let done: u64 = 0
+    while done < p.len {
+        let at = (offset + done).to_i64()
+        let n = if read { mitosis.host.Libc.read_at(fd, p.host + done, p.len - done, at) } else { mitosis.host.Libc.write_at(fd, p.host + done, p.len - done, at) }
+        if n <= 0 { return false }
+        done += n.to_u64()
+    }
+    true
+}
+
+/// Carries out one request. Returns its status and how many bytes were written to the guest.
+priv fn Disk.serve(d: Disk, parts: [mitosis.virtio.Part], kind: u64) -> (u8, u64) needs { mitosis.host.Host, std.Unsafe } {
+    let head = std.ffi.Ptr.from_raw<u64>(parts[0].host)
+    let sector = head.read_at(1)
+    let data = parts[1..parts.len() - 1]
+    match kind {
+        0 | 1 => {
+            if (kind == 1 && d.device.offered & READ_ONLY != 0) || sector > d.size / SECTOR { return (IO_ERROR, 0) }
+            let at = sector * SECTOR
+            if !valid_data(data, kind == 0, d.size - at) { return (IO_ERROR, 0) }
+            let filled: u64 = 0
+            for p in data {
+                if !move_all(d.fd, p, at, kind == 0) { return (IO_ERROR, filled) }
+                at += p.len
+                if kind == 0 { filled += p.len }
+            }
+            (OK, filled)
+        }
+        4 if data.len() == 0 => (if mitosis.host.Libc.fsync(d.fd) == 0 { OK } else { IO_ERROR }, 0)
+        _ => (UNSUPPORTED, 0)
+    }
+}
+
+/// Answers one batch of requests.
+pub fn Disk.work(mut d: Disk, ram: mitosis.virtio.Ram) needs { mitosis.host.Host, std.Unsafe } {
+    try {
+        let any = false
+        if d.device.pending == 0 || d.device.limit.blocked { d.device.pending = d.device.queues[0].waiting(ram)? }
+        let bytes: u64 = 0
+        while d.device.pending > 0 && bytes < 4 << 20 {
+            let c = d.device.queues[0].take_waiting(ram)?
+            d.device.pending -= 1
+            let size: u64 = 0
+            for p in c.parts { size += p.len }
+            if size > 16 << 20 { fail mitosis.virtio.Broken { why: 11 } }
+            bytes += size
+            let n = c.parts.len()
+            if n < 2 || c.parts[0].write || c.parts[0].len < 16 || c.parts[0].host % 8 != 0 || !c.parts[n - 1].write || c.parts[n - 1].len == 0 {
+                fail mitosis.virtio.Broken { why: 10 }
+            }
+            let amount = size - c.parts[0].len - c.parts[n - 1].len
+            let blocked = d.device.limit.blocked
+            if !d.device.limit.take(amount) {
+                if !blocked { d.device.stats.inc("rate_limiter_throttled_events") }
+                d.device.queues[0].untake(1)
+                d.device.pending += 1
+                break
+            }
+            if blocked { d.device.stats.inc("rate_limiter_event_count") }
+            let started = if d.device.stats.enabled { mitosis.host.Os.micros() } else { 0 }
+            let kind = std.ffi.Ptr.from_raw<u64>(c.parts[0].host).read_at(0) & 0xffff_ffff
+            let (status, filled) = d.serve(c.parts, kind)
+            if d.device.stats.enabled {
+                if status != OK { d.device.stats.inc("execute_fails") }
+                else if kind == 4 { d.device.stats.inc("flush_count") }
+                else {
+                    let op = if kind == 0 { "read" } else { "write" }
+                    d.device.stats.inc("${op}_count")
+                    d.device.stats.add("${op}_bytes", amount)
+                    d.device.stats.record("${op}_agg", mitosis.host.Os.micros() - started)
+                }
+            }
+            std.ffi.MutPtr.from_raw<u8>(c.parts[n - 1].host).write_at(0, status)
+            d.device.queues[0].give(ram, c.head, filled + 1)
+            any = true
+        }
+        if any && d.device.queues[0].publish(ram) { d.device.interrupt = d.device.interrupt | 1 }
+    } catch { mitosis.virtio.Broken { why } => {
+        let _ = why
+        d.device.stats.inc("invalid_reqs_count")
+        d.device.fail_guest()
+    } }
+}
+
+priv fn valid_data(data: [mitosis.virtio.Part], read: bool, available: u64) -> bool {
+    let left = available
+    for p in data {
+        if p.write != read || p.len == 0 || p.len % SECTOR != 0 || p.len > left { return false }
+        left -= p.len
+    }
+    data.len() > 0
+}
+
+test "validate every block segment before moving data" {
+    let p = mitosis.virtio.Part { host: 0, len: 512, write: false }
+    assert valid_data([p, p], false, 1024)
+    assert !valid_data([p, p], false, 512)
+    assert !valid_data([p, mitosis.virtio.Part { host: 0, len: 512, write: true }], false, 1024)
+    assert !valid_data([p, mitosis.virtio.Part { host: 0, len: 1, write: false }], false, 1024)
+}

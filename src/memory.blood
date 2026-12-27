@@ -1,0 +1,122 @@
+/// How much of the host's memory a machine has, and how it gives some back.
+namespace mitosis.machine
+
+/// Bytes that are written, or compared, before the host lets go of its own view of them.
+const PIECE: u64 = 64 << 20
+
+/// Words of a machine's gauge: a file in its folder that others read while it runs, without disturbing it.
+pub const GAUGE_WORDS: u64 = 16
+pub const GAUGE_RAM: u64 = 0
+/// Bytes that the guest was asked to put in the balloon, bytes that are in it, and bytes ever given back.
+pub const GAUGE_TARGET: u64 = 1
+pub const GAUGE_BALLOON: u64 = 2
+pub const GAUGE_RETURNED: u64 = 3
+/// Bytes that the machine has and that its footprint does not show, as of the last `Machine.measure`, and how many of those there were.
+pub const GAUGE_HIDDEN: u64 = 4
+pub const GAUGE_MEASURED: u64 = 5
+/// What the guest says: see `mitosis.balloon.Told`.
+pub const GAUGE_FREE: u64 = 6
+pub const GAUGE_AVAILABLE: u64 = 7
+pub const GAUGE_TOLD: u64 = 8
+pub const GAUGE_TOLD_AT: u64 = 9
+/// 1 if the guest has a driver for its balloon.
+pub const GAUGE_LIVE: u64 = 10
+/// 1 if the pool has stopped the machine.
+pub const GAUGE_FAILED: u64 = 12
+pub const GAUGE_HELD: u64 = 11
+
+/// Lets others see this machine's figures in `gauge`, a page of memory that is shared with them.
+pub fn Machine.show(mut m: Machine, gauge: u64) needs { std.Unsafe } {
+    m.gauge = gauge
+    m.note()
+}
+
+pub fn Machine.failed_recovery(m: Machine) needs { std.Unsafe } {
+    if m.gauge != 0 { std.ffi.MutPtr.from_raw<u64>(m.gauge).write_at(GAUGE_FAILED, 1) }
+}
+
+pub fn Machine.note(m: Machine) needs { std.Unsafe } {
+    if m.gauge == 0 { return }
+    let g = std.ffi.MutPtr.from_raw<u64>(m.gauge)
+    g.write_at(GAUGE_RAM, m.ram)
+    g.write_at(GAUGE_HIDDEN, m.hidden)
+    g.write_at(GAUGE_MEASURED, m.measured)
+    for b in m.balloons {
+        g.write_at(GAUGE_TARGET, b.target * mitosis.balloon.PAGE)
+        g.write_at(GAUGE_BALLOON, b.size * mitosis.balloon.PAGE)
+        g.write_at(GAUGE_RETURNED, b.returned)
+        g.write_at(GAUGE_FREE, b.told.free)
+        g.write_at(GAUGE_AVAILABLE, b.told.available)
+        g.write_at(GAUGE_TOLD_AT, b.told.at)
+        g.write_at(GAUGE_TOLD, b.told.times)
+        g.write_at(GAUGE_LIVE, if b.device.live() { 1 } else { 0 })
+    }
+}
+
+/// Bytes of the host's memory that this machine has to itself, each counted once. This process must run nothing else.
+///
+/// macOS adds up what the host sees and what the guest sees, so whatever both have touched counts twice, and what
+/// neither sees at the moment not at all. The first is undone here. The second is remembered as `hidden`: without that,
+/// a guest could have its devices fill memory that it never looks at, and nobody would know.
+pub fn Machine.measure(mut m: Machine) -> u64 needs { mitosis.host.Host, std.Unsafe } {
+    mitosis.host.Os.unsee(m.mem, m.ram)
+    let own: u64 = 0
+    let none: Vec<mitosis.host.Range> = []
+    for r in mitosis.host.Os.own(m.mem, m.ram) catch { _e => none } { own += r.len }
+    let shown = mitosis.host.Os.footprint(mitosis.host.Libc.pid())
+    m.hidden = if own > shown { own - shown } else { 0 }
+    m.measured += 1
+    m.weighed = shown
+    m.note()
+    shown + m.hidden
+}
+
+/// The same, measured again only if there is a point in it.
+pub fn Machine.weigh(mut m: Machine) -> u64 needs { mitosis.host.Host, std.Unsafe } {
+    let shown = mitosis.host.Os.footprint(mitosis.host.Libc.pid())
+    if shown <= m.weighed + 16 * MB { return shown + m.hidden }
+    m.measure()
+}
+
+/// Says in the gauge whether the pool has stopped this machine.
+pub fn Machine.mark_held(m: Machine, held: bool) needs { std.Unsafe } {
+    if m.gauge != 0 { std.ffi.MutPtr.from_raw<u64>(m.gauge).write_at(GAUGE_HELD, if held { 1 } else { 0 }) }
+}
+
+pub fn Machine.ceiling(m: Machine) -> u64 { m.ram }
+
+/// Asks the guest for `bytes` of its memory. What it has given already counts.
+pub fn Machine.squeeze(mut m: Machine, bytes: u64) needs { mitosis.host.Host, std.Unsafe } {
+    let limit = if m.ram > mitosis.pool.PROMISE { m.ram - mitosis.pool.PROMISE } else { 0 }
+    for b in mut m.balloons { let n = std.num.min(bytes, std.num.min(limit, b.cap)); b.want(n / mitosis.balloon.PAGE) }
+    m.note()
+}
+
+/// Asks the guest how much it could spare.
+pub fn Machine.question(mut m: Machine) needs { std.Unsafe } {
+    let ram = m.guest()
+    for b in mut m.balloons { b.ask(ram) }
+}
+
+/// Writes to `fd` what `ranges` of this machine's memory hold. Returns how much that was.
+fn Machine.save(m: Machine, fd: i32, ranges: [mitosis.host.Range]) -> u64 needs { mitosis.host.Host } fails { mitosis.host.Refused } {
+    let total: u64 = 0
+    // Reading memory here makes it count twice for a while: see `Machine.measure`. That stays small this way.
+    let seen: u64 = 0
+    for r in ranges {
+        let done: u64 = 0
+        while done < r.len {
+            let n = mitosis.host.Libc.write_at(fd, m.mem + r.at + done, std.num.min(r.len - done, PIECE), (r.at + done).to_i64())
+            if n <= 0 { fail mitosis.host.Refused { call: "pwrite", code: -1 } }
+            done += n.to_u64()
+            seen += n.to_u64()
+            if seen >= PIECE {
+                mitosis.host.Os.unsee(m.mem, r.at + done)
+                seen = 0
+            }
+        }
+        total += r.len
+    }
+    mitosis.host.Os.unsee(m.mem, m.ram)
+    total
+}

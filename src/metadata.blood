@@ -1,0 +1,89 @@
+namespace mitosis.firecracker
+
+const TOO_LARGE: str = "MMDS limit exceeded error: The MMDS patch request doesn't fit."
+
+priv fn merge_data(old: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = patch else { return patch.clone() }
+    let b = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+    if old is .Object { keys: prior, values: data } {
+        for i in 0..prior.len() {
+            if patch.get_view(prior[i]) is .None { b.push(prior[i].clone(), data[i].clone()) }
+        }
+    }
+    for i in 0..keys.len() {
+        if !values[i].is_null() {
+            let from = if old.get_view(keys[i]) is .Some(v) { v.to_owned() } else { std.json.Value.Null }
+            b.push(keys[i].clone(), merge_data(from, values[i]))
+        }
+    }
+    b.finish()
+}
+
+fn Vm.metadata_write(mut vm: Vm, body: [u8], patch: bool) fails { Fault } {
+    let data = parse(body)?
+    if patch {
+        if vm.metadata == "" { fail fault("MMDS error: The MMDS data store is not initialized.") }
+        data = merge_data(parse(std.bytes.of_str(vm.metadata))?, data)
+    }
+    let text = std.json.encode(data)
+    if text.len() > vm.metadata_limit { fail fault(TOO_LARGE) }
+    for m in mut vm.machines { m.set_metadata(text) }
+    vm.metadata = text
+}
+
+@derive(std.Json)
+struct MetadataConfig {
+    pub version: str
+    pub ipv4_address: str
+    pub network_interfaces: Vec<str>
+    pub disable_host_get: bool
+    pub imds_compat: bool
+}
+
+fn link_local(s: str) -> Option<u32> {
+    let parts = s.split(".")
+    if parts.len() != 4 || parts[0] != "169" || parts[1] != "254" { return .None }
+    let ip: u32 = 0
+    for part in parts {
+        let v = std.num.parse_u64(part) catch { _e => return .None }
+        if v > 255 { return .None }
+        ip = (ip << 8) | v.to_u32()
+    }
+    .Some(ip)
+}
+
+fn Vm.configure_metadata(mut vm: Vm, v: std.json.Value) fails { Fault } {
+    let g = given(v, ["version", "ipv4_address", "network_interfaces", "disable_host_get", "imds_compat"], true)?
+    let conf = MetadataConfig {
+        version: g.word("version", ["V1", "V2"])?
+        ipv4_address: g.text("ipv4_address")? ?? "169.254.169.254"
+        network_interfaces: []
+        disable_host_get: g.flag("disable_host_get")? ?? false
+        imds_compat: g.flag("imds_compat")? ?? false
+    }
+    if vm.state != .NotStarted { fail fault(AFTER) }
+    if conf.imds_compat { fail cannot("EC2 IMDS compatibility is unavailable.") }
+    if link_local(conf.ipv4_address) is .None { fail fault("MMMDS config error: The MMDS IPv4 address is not link local.") }
+    if g.get("network_interfaces") is .None { fail unreadable("missing field `network_interfaces`") }
+    for item in g.list("network_interfaces")? {
+        let .Some(id) = item.as_str() else { fail unreadable("expected a string") }
+        let found = false
+        for c in vm.cards { if c.iface_id == id { found = true } }
+        if !found { fail fault("MMMDS config error: The list of network interface IDs provided contains at least one ID that does not correspond to any existing network interface.") }
+        conf.network_interfaces.push(id.clone())
+    }
+    if conf.network_interfaces.len() == 0 { fail fault("MMMDS config error: The list of network interface IDs that allow forwarding MMDS requests is empty.") }
+    vm.old = conf.version == "V1"
+    vm.mmds = .Some(conf)
+    vm.configured = true
+}
+
+test "metadata merge removes fields and replaces arrays" {
+    let vm = blank("test")
+    vm.metadata_write(b"{\"a\":[1],\"b\":true}", false)?
+    vm.metadata_write(b"{\"a\":[2],\"b\":null}", true)?
+    assert vm.metadata == "{\"a\":[2]}"
+    vm.metadata_limit = 10
+    assert (try vm.metadata_write(b"{\"extra\":123}", true)).is_err()
+    assert vm.metadata == "{\"a\":[2]}"
+}

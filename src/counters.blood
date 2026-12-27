@@ -1,0 +1,33 @@
+namespace mitosis.stats
+
+pub struct Data {
+    pub enabled: bool = false
+    pub values: Map<str, u64> = Map.new()
+}
+
+pub fn Data.add(mut d: Data, key: str, amount: u64) {
+    if !d.enabled { return }
+    let old = d.values.lookup(key) ?? 0
+    d.values.insert(key.clone(), old + amount)
+}
+
+pub fn Data.inc(mut d: Data, key: str) { d.add(key, 1) }
+
+pub fn Data.record(mut d: Data, key: str, elapsed: u64) {
+    if !d.enabled { return }
+    let low = d.values.lookup("$key.min_us") ?? elapsed
+    let high = d.values.lookup("$key.max_us") ?? elapsed
+    d.values.insert("$key.min_us", std.num.min(low, elapsed))
+    d.values.insert("$key.max_us", std.num.max(high, elapsed))
+    d.add("$key.sum_us", elapsed)
+}
+
+pub fn Data.collect(d: Data, mut out: Map<str, u64>, group: str) {
+    for name in d.values.keys() {
+        let key = "$group$name"
+        let value = d.values.lookup(name) ?? 0
+        let previous = out.lookup(key) ?? 0
+        let result = if name.ends_with(".min_us") { std.num.min(out.lookup(key) ?? value, value) } else if name.ends_with(".max_us") { std.num.max(previous, value) } else { previous + value }
+        out.insert(key, result)
+    }
+}

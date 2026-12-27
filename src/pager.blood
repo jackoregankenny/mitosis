@@ -1,0 +1,41 @@
+namespace mitosis.linux
+
+priv fn pager(size: u64, huge: bool, socket: i32) -> u64 needs { Abi, Kernel, mitosis.host.Libc } fails { mitosis.host.Refused } {
+    let page: u64 = if huge { 2097152 } else { Kernel.sysconf(30).to_u64() }
+    if size % page != 0 { fail mitosis.host.Refused { call: "unaligned guest RAM", code: -1 } }
+    let base = mitosis.host.Libc.mmap(0, size, 3, if huge { 0x54040022 } else { 34 }, -1, 0)
+    if base == std.u64.MAX { fail mitosis.host.Refused { call: if huge { "mapping RAM (reserve enough 2 MiB huge pages)" } else { "mapping RAM" }, code: errno() } }
+    if socket < 0 { return base }
+    let fd = Kernel.privileges(if Abi.packed() { 323 } else { 282 }, 0x80800, 0, 0, 0, 0).to_i32()
+    if fd < 0 {
+        provide { std.mem.Arena } {
+            let path = std.ffi.CStr.from_str("/dev/userfaultfd") catch { _e => fail mitosis.host.Refused { call: "userfaultfd", code: -1 } }
+            let dev = mitosis.host.Libc.create(path, 0x80002, 0)
+            if dev >= 0 {
+                fd = Kernel.ioctl(dev, 0xaa01, 0x80800)
+                let _ = mitosis.host.Libc.close(dev)
+            }
+        }
+    }
+    let api: [u64; 3] = [0xaa, 8, 0]
+    let slot: [u64; 4] = [base, size, 1, 0]
+    if fd < 0 || Kernel.ioctl_words(fd, 0xc018aa3f, mut api) < 0 || Kernel.ioctl_words(fd, 0xc020aa00, mut slot) < 0 {
+        fail mitosis.host.Refused { call: "opening or registering userfaultfd (check host permissions)", code: errno() }
+    }
+    // One UFFD registration, one region per RAM slot. File offsets stay packed.
+    let low = if Abi.packed() { std.num.min(size, mitosis.virtio.LOW_RAM) } else { size }
+    let json = "[{\"base_host_virt_addr\":$base,\"size\":$low,\"offset\":0,\"page_size\":$page,\"page_size_kib\":$page}"
+    if size > low {
+        json.push(",{\"base_host_virt_addr\":${base + low},\"size\":${size - low},\"offset\":$low,\"page_size\":$page,\"page_size_kib\":$page}")
+    }
+    json.push("]")
+    let buf = mapped(4096, -1, false, true)?
+    defer { let _ = mitosis.host.Libc.unmap(buf, 4096) }
+    let _ = mitosis.host.Libc.copy_in(buf + 40, std.bytes.of_str(json), json.len())
+    let data: [u64; 5] = [buf + 40, json.len(), 20, 0x100000001, fd.to_u64()]
+    let _ = mitosis.host.Libc.copy_words(buf, data, 40)
+    let msg: [u64; 7] = [0, 0, buf, 1, buf + 16, 24, 0]
+    if Kernel.send_message(socket, msg, 0x4000) != json.len().to_i64() { fail mitosis.host.Refused { call: "sending userfaultfd", code: errno() } }
+    // The Firecracker process owns the socket and uffd until exit.
+    base
+}

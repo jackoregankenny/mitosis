@@ -1,0 +1,121 @@
+/// CPU identification and feature masks.
+namespace mitosis.templates
+
+@derive(Copy)
+pub struct Bits { pub mask: u64, pub value: u64 }
+@derive(Copy)
+pub struct Register { pub addr: u64, pub bits: Bits, pub high: Bits = Bits { mask: 0, value: 0 } }
+@derive(Copy)
+pub struct Leaf { pub leaf: u64, pub sub: u64, pub flags: u64, pub slot: u64, pub bits: Bits }
+pub struct Profile {
+    pub smt: bool = false
+    pub track: bool = false
+    pub name: str = "None"
+    pub caps: Vec<u64> = []
+    pub features: Vec<Register> = []
+    pub regs: Vec<Register> = []
+    pub leaves: Vec<Leaf> = []
+}
+
+pub fn Bits.apply(b: Bits, old: u64) -> u64 { (old & ~b.mask) | b.value }
+
+pub fn bitmap(s: str, width: u64) -> Option<Bits> {
+    let v = std.bytes.of_str(s)
+    if !s.starts_with("0b") || v.len() <= 2 || v.len() > width + 2 { return .None }
+    let mask: u64 = 0
+    let value: u64 = 0
+    for ch in v[2..] {
+        mask = mask << 1
+        value = value << 1
+        if ch == '1' { value = value | 1 }
+        if ch == '0' || ch == '1' { mask = mask | 1 } else if ch != 'x' { return .None }
+    }
+    .Some(Bits { mask, value })
+}
+
+pub fn v1n1() -> Profile {
+    let p = Profile {}
+    for (reg,mask,value) in [
+        (0xc020u64,0x000f000f00000000u64,0u64)
+        (0xc030,0xf0ff0fff0000f000,0x1000)
+        (0xc031,0x00fff00000fff00f,0x100001)
+        (0xc03a,0x0000000f00000000,0)
+    ] {
+        p.regs.push(Register { addr: 0x6030_0000_0013_0000 | reg, bits: Bits { mask, value } })
+    }
+    p
+}
+
+pub fn compatible(name: str, amd: bool, signature: u32) -> bool {
+    let model = signature & 0x0fff_0fff
+    if amd { return name == "T2A" && model == 0x00a0_0f11 }
+    let sky = model == 0x50654
+    let cascade = model == 0x50657
+    let ice = model == 0x606a6
+    match name {
+        "C3" | "T2" => sky || cascade || ice
+        "T2S" => sky || cascade
+        "T2CL" => cascade || ice
+        _ => false
+    }
+}
+
+test "model restrictions and ternary masks" {
+    assert compatible("T2A",true,0xa00f11)
+    assert !compatible("T2A",false,0xa00f11)
+    assert compatible("C3",false,0x50654)
+    assert !compatible("T2CL",false,0x50654)
+    assert !compatible("T2S",false,0x606a6)
+    assert compatible("T2",false,0x606a6)
+    if bitmap("0b1x0",3) is .Some(b) { assert b.apply(3) == 6 } else { assert false }
+    assert bitmap("0b111",2).is_none()
+    assert v1n1().regs.len() == 4
+    for name in ["C3","T2","T2S","T2A","T2CL"] { assert x86(name).leaves.len() > 0 }
+}
+
+/// KVM_GET_SUPPORTED_CPUID returns a header followed by 40-byte entries.
+/// CPUID values are packed as pairs of 32-bit words.
+pub fn Profile.cpuid(p: Profile, name: str, mut table: [u64]) fails { mitosis.host.Refused } {
+    let n = table[0] & 0xffff_ffff
+    if n > (table.len()-1)/5 { fail mitosis.host.Refused { call: "short CPUID table", code: -1 } }
+    let vendor: u64 = 0
+    let signature: u32 = 0
+    for i in 0..n {
+        let j = 1 + i*5
+        if table[j] == 0 { vendor = table[j+2] & 0xffff_ffff }
+        if table[j] == 1 { signature = (table[j+1] >> 32).to_u32() }
+    }
+    if name != "None" {
+        if vendor != (if name == "T2A" { 0x6874_7541 } else { 0x756e_6547 }) {
+            fail mitosis.host.Refused { call: "CPU vendor mismatched between actual CPU and CPU template.", code: -1 }
+        }
+        if !compatible(name,vendor == 0x6874_7541,signature) {
+            fail mitosis.host.Refused { call: "The current CPU model is not permitted to apply the CPU template.", code: -1 }
+        }
+    }
+    for change in p.leaves {
+        let found = false
+        for i in 0..n {
+            let j = 1 + i*5
+            if table[j] != (change.leaf | (change.sub << 32)) { continue }
+            found = true
+            table[j+1] = (table[j+1] & 0xffff_ffff_0000_0000) | change.flags
+            let k = j + (3+change.slot)/2
+            let shift = ((3+change.slot)%2)*32
+            let value = (table[k] >> shift) & 0xffff_ffff
+            table[k] = (table[k] & ~(0xffff_ffffu64 << shift)) | (change.bits.apply(value) << shift)
+            break
+        }
+        if !found { fail mitosis.host.Refused { call: "CPU template requires an unavailable CPUID leaf", code: -1 } }
+    }
+}
+
+test "CPUID applies only the selected register and rejects a missing leaf" {
+    let words: [u64; 6] = [1,7,0,0x1234_5678_89ab_cdef,0,0]
+    let p = Profile {}
+    p.leaves.push(Leaf { leaf: 7, sub: 0, flags: 1, slot: 2, bits: Bits { mask: 255, value: 1 } })
+    assert (try p.cpuid("None",mut words)).is_ok()
+    assert words[3] == 0x1234_5601_89ab_cdef
+    words[1] = 9
+    assert !(try p.cpuid("None",mut words)).is_ok()
+}

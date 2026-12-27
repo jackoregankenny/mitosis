@@ -1,0 +1,3 @@
+#!/bin/sh
+# For programs that start Firecracker themselves: point them at this file, or put its folder first in PATH.
+exec "$(dirname "$0")/../out/mitosis" firecracker "$@"

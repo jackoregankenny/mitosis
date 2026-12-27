@@ -1,0 +1,51 @@
+namespace mitosis.firecracker
+
+priv fn bucket(g: Given, key: str) -> Option<mitosis.limits.Bucket> fails { Fault } {
+    let .Some(v) = g.get(key) else { return .None }
+    let b = given(v, ["size", "one_time_burst", "refill_time"], false)?
+    let .Some(size) = b.number("size", 10000000000)? else { fail unreadable("missing field `size`") }
+    let .Some(refill_time) = b.number("refill_time", 1000000000)? else { fail unreadable("missing field `refill_time`") }
+    .Some(mitosis.limits.Bucket { size, refill_time, one_time_burst: b.number("one_time_burst", 10000000000)? })
+}
+
+fn limiter(g: Given, key: str) -> Option<mitosis.limits.Config> fails { Fault } {
+    let .Some(v) = g.get(key) else { return .None }
+    let c = given(v, ["bandwidth", "ops"], true)?
+    .Some(mitosis.limits.Config { bandwidth: bucket(c, "bandwidth")?, ops: bucket(c, "ops")? })
+}
+
+fn Vm.change_net(mut vm: Vm, id: str, g: Given) fails { Fault } {
+    if g.need("iface_id")? != id { fail fault("The id from the path does not match the id from the body!") }
+    let rx = limiter(g, "rx_rate_limiter")?
+    let tx = limiter(g, "tx_rate_limiter")?
+    if vm.state == .NotStarted { fail fault(BEFORE) }
+    for i in 0..vm.cards.len() {
+        if vm.cards[i].iface_id != id { continue }
+        if rx is .Some(c) { vm.cards[i].rx_rate_limiter = .Some(vm.machines[0].change_rx(i, c)) }
+        if tx is .Some(c) { vm.cards[i].tx_rate_limiter = .Some(vm.machines[0].change_tx(i, c)) }
+        return
+    }
+    fail fault("Network config error: Unable to update the net device: Failed perform action on device: Device not found")
+}
+
+@derive(std.Json)
+struct Entropy { pub rate_limiter: Option<mitosis.limits.Config> }
+
+fn Vm.set_entropy(mut vm: Vm, v: std.json.Value) fails { Fault } {
+    let g = given(v, ["rate_limiter"], true)?
+    let rate_limiter = limiter(g, "rate_limiter")?
+    if vm.state != .NotStarted { fail fault(AFTER) }
+    vm.entropy = .Some(Entropy { rate_limiter })
+    vm.configured = true
+}
+
+fn valid_limits(c: Option<mitosis.limits.Config>) -> bool {
+    if c is .Some(config) {
+        for part in [config.bandwidth.clone(), config.ops.clone()] {
+            if part is .Some(b) {
+                if b.size > 10000000000 || b.refill_time > 1000000000 || (b.one_time_burst ?? 0) > 10000000000 { return false }
+            }
+        }
+    }
+    true
+}

@@ -1,0 +1,12 @@
+{
+  "about": "Claude Code and Codex, with git, node and python. There is no login in it.",
+  "memory_mb": 512,
+  "files": [
+    {"from": "setup.sh", "to": "/root/setup.sh", "mode": "755"},
+    {"from": "live.py", "to": "/usr/local/lib/mitosis/live.py", "mode": "755"}
+  ],
+  "steps": ["/root/setup.sh", "rm /root/setup.sh"],
+  "internet": true,
+  "warm": "claude --version && codex --version",
+  "check": "claude --version && codex --version && git --version && node --version && python3 /usr/local/lib/mitosis/live.py version"
+}

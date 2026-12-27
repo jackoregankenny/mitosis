@@ -1,0 +1,17 @@
+namespace mitosis.firecracker
+
+priv fn nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    let l = c | 32
+    if l >= 'a' && l <= 'f' { .Some(l - 'a' + 10) } else { .None }
+}
+
+fn mac_bytes(s: str) -> Option<[u8; 6]> {
+    if s.len() != 17 { return .None }
+    let b: [u8; 6] = [0; 6]
+    for i in 0..6 {
+        if i > 0 && s.byte(i * 3 - 1) != ':' { return .None }
+        b[i] = nibble(s.byte(i * 3))? * 16 + nibble(s.byte(i * 3 + 1))?
+    }
+    .Some(b)
+}

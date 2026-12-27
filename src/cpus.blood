@@ -1,0 +1,255 @@
+/// One command pipe and one event pipe per secondary. Each message is
+/// four words, small enough for an atomic pipe write. Only a state transfer
+/// has a payload, prefixed with its length. The owner waits for a reply
+/// before re-entering the guest.
+///
+/// 0 stop, 1 ready/start, 2 read/reply, 3 write, 4 off, 5 reset,
+/// 6 CPU_ON, 7 error, 9 pause, 10 save, 11 restore,
+/// 12 resume, 13 affinity, 14 CPU_OFF, 15 clock offset, 16 start paused.
+namespace mitosis.machine
+
+@derive(Copy)
+pub struct Peer { pub queued: bool = false, pub pc: u64 = 0, pub context: u64 = 0, pub online: bool = false, pub command: i32, pub events: i32, pub id: u64 }
+
+pub fn Machine.root(m: Machine) -> mitosis.host.Vcpu { m.vcpu }
+
+fn write_all(fd: i32, data: [u8]) needs { mitosis.host.Host } fails { mitosis.host.Refused } {
+    let at: u64 = 0
+    while at < data.len() {
+        let n = mitosis.host.Libc.write(fd,data[at..])
+        if n < 0 && mitosis.host.Os.errno() == 4 { continue }
+        if n <= 0 { fail mitosis.host.Refused { call: "CPU pipe write", code: -1 } }
+        at += n.to_u64()
+    }
+}
+
+fn read_all(fd: i32, mut data: [u8]) needs { mitosis.host.Host } fails { mitosis.host.Refused } {
+    let at: u64 = 0
+    while at < data.len() {
+        let n = mitosis.host.Libc.read(fd,mut data[at..])
+        if n < 0 && mitosis.host.Os.errno() == 4 { continue }
+        if n <= 0 { fail mitosis.host.Refused { call: "CPU pipe read", code: -1 } }
+        at += n.to_u64()
+    }
+}
+
+pub fn send(fd: i32, words: [u64; 4]) needs { mitosis.host.Host } fails { mitosis.host.Refused } {
+    let b = std.bytes.Bytes.new()
+    for x in words { b.push_u64_le(x) }
+    write_all(fd,b.view_of())?
+}
+
+pub fn receive(fd: i32) -> [u64; 4] needs { mitosis.host.Host } fails { mitosis.host.Refused } {
+    let data: [u8; 32] = [0;32]
+    read_all(fd,mut data)?
+    let r = std.bytes.Reader.new(data)
+    let words: [u64; 4] = [0;4]
+    for i in 0..4 { words[i] = r.u64_le() ?? 0 }
+    words
+}
+
+pub fn pending(fd: i32, ms: i32) -> bool needs { mitosis.host.Host } {
+    let fds = [fd.to_u64() | (1 << 32)]
+    mitosis.host.Libc.poll(mut fds, 1, ms) > 0
+}
+
+fn Machine.next_exit(mut m: Machine, mut source: u64) -> mitosis.host.Exit
+    needs { mitosis.host.Cpu, mitosis.host.Host } fails { mitosis.host.Refused } {
+    for i in 0..m.peers.len() {
+        let p = m.peers[i]
+        if pending(p.events, 0) {
+            let msg = receive(p.events)?
+            source = i + 1
+            if msg[0] == 14 { send(p.command, [2,0,0,0])? }
+            match msg[0] {
+                13 => return .Affinity { index: msg[1] }
+                14 => { m.peers[i].online = false; return .Kicked }
+                2 => return .Read { address: msg[1], width: msg[2] }
+                3 => return .Write { address: msg[1], width: msg[2], value: msg[3] }
+                4 => return .Off
+                5 => return .Reset
+                6 => return .On { index: msg[1], pc: msg[2], context: msg[3] }
+                _ => fail mitosis.host.Refused { call: "secondary exit", code: -1 }
+            }
+        }
+    }
+    if m.parked {
+        let _ = pending(m.peers[0].events,1)
+        return .Kicked
+    }
+    mitosis.host.Cpu.run(mut m.vcpu)?
+}
+
+// Phase one stops the guest. Only read state after every peer has stopped.
+priv fn save_cpu(c: mitosis.host.Vcpu, r: i32, w: i32)
+    needs { mitosis.host.Cpu, mitosis.host.Host } fails { mitosis.host.Refused } {
+    send(w,[9,1,0,0])?
+    if receive(r)?[0] == 0 { return }
+    let data = mitosis.host.Cpu.freeze(c)?
+    send(w,[10,data.len(),0,0])?
+    write_all(w,data)?
+    let _ = receive(r)?
+}
+
+priv fn serve_cpu(mut c: mitosis.host.Vcpu, main: u64, r: i32, w: i32)
+    needs { mitosis.host.Cpu, mitosis.host.Host } fails { mitosis.host.Refused } {
+    send(w, [1,c.id,0,0])?
+    let bias: u64 = 0
+    loop {
+        let begin = receive(r)?
+        if begin[0] == 0 { return }
+        if begin[0] == 15 { bias = begin[1]; continue }
+        if begin[0] == 9 { send(w,[9,0,0,0])?; continue }
+        if begin[0] == 16 {
+            c.bias = bias
+            mitosis.host.Cpu.start(c,begin[1],begin[2])?
+            let data = mitosis.host.Cpu.freeze(c)?
+            send(w,[10,data.len(),0,0])?
+            write_all(w,data)?
+            let _ = receive(r)?
+            return
+        }
+        if begin[0] == 10 { send(w,[10,0,0,0])?; continue }
+        if begin[0] == 11 {
+            let data: Vec<u8> = Vec.filled(begin[1],0)
+            read_all(r,mut data)?
+            bias = begin[2]
+            mitosis.host.Cpu.thaw(c,data,begin[2])?
+            send(w,[11,0,0,0])?
+            if receive(r)?[0] == 0 { return }
+        } else if begin[0] != 12 { c.bias = bias; mitosis.host.Cpu.start(c, begin[1], begin[2])? }
+        loop {
+            let reading = false
+            let power = false
+            let park = false
+            match mitosis.host.Cpu.run(mut c)? {
+                .Kicked => {
+                    if !pending(r,0) { continue }
+                    if receive(r)?[0] == 0 { return }
+                    save_cpu(c,r,w)?
+                    return
+                }
+                .Park => { park = true; send(w,[14,0,0,0])? }
+                .Affinity { index } => { power = true; send(w,[13,index,0,0])? }
+                .On { index, pc, context } => { power = true; send(w, [6,index,pc,context])? }
+                .Off => send(w, [4,0,0,0])?
+                .Reset => send(w, [5,0,0,0])?
+                .Strange { what, syndrome, pc, address } => { let _ = what; send(w, [7,syndrome,pc,address])? }
+                .Read { address, width } => { reading = true; send(w, [2,address,width,0])? }
+                .Write { address, width, value } => send(w, [3,address,width,value])?
+            }
+            while !pending(r,0) {
+                mitosis.host.Cpu.kick(main)
+                if pending(r,1) { break }
+            }
+            let reply = receive(r)?
+            if reply[0] == 0 { return }
+            if reply[0] == 9 {
+                let complete = receive(r)?
+                if complete[0] == 0 { return }
+                if park { send(w,[9,0,0,0])?; break }
+                if power { mitosis.host.Cpu.psci_reply(c,complete[1])? }
+                if reading { mitosis.host.Cpu.answer(mut c,complete[1])? }
+                save_cpu(c,r,w)?
+                return
+            }
+            if park { break }
+            if power { mitosis.host.Cpu.psci_reply(c,reply[1])? }
+            if reading { mitosis.host.Cpu.answer(mut c, reply[1])? }
+        }
+    }
+}
+
+pub fn worker(root: mitosis.host.Vcpu, index: u64, r: i32, w: i32)
+    needs { mitosis.host.Cpu, mitosis.host.Host } {
+    defer {
+        let _ = mitosis.host.Libc.close(r)
+        let _ = mitosis.host.Libc.close(w)
+        mitosis.host.Cpu.kick(root.id)
+    }
+    let c = mitosis.host.Cpu.secondary(root,index) catch { _e => return }
+    let _ = try serve_cpu(mut c,root.id,r,w)
+    mitosis.host.Cpu.destroy(c)
+}
+
+fn Machine.power(mut m: Machine, index: u64, pc: u64, context: u64, query: bool, stopping: bool) -> u64
+    needs { mitosis.host.Cpu, mitosis.host.Host } fails { mitosis.host.Refused } {
+    if index > m.peers.len() { return std.u64.MAX - 1 }
+    let on = if index == 0 { !m.parked } else { m.peers[index-1].online }
+    if query { return if on { 0 } else { 1 } }
+    if on { return std.u64.MAX - 3 }
+    if index == 0 {
+        mitosis.host.Cpu.start(m.vcpu,pc,context)?
+        m.parked = false
+    } else {
+        m.peers[index-1].online = true
+        if stopping {
+            m.peers[index-1].queued = true
+            m.peers[index-1].pc = pc
+            m.peers[index-1].context = context
+        } else { send(m.peers[index-1].command,[1,pc,context,0])? }
+    }
+    0
+}
+
+pub fn Machine.pause_all(mut m: Machine) needs { mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.host.Refused } {
+    m.states.clear()
+    for p in m.peers { send(p.command,[9,0,0,0])? }
+    for i in 0..m.peers.len() {
+        let p = m.peers[i]
+        while !pending(p.events,0) {
+            mitosis.host.Cpu.kick(p.id)
+            if pending(p.events,1) { break }
+        }
+        let ack = receive(p.events)?
+        // A device exit can race the kick. Complete it before saving the PC.
+        if ack[0] == 2 || ack[0] == 3 {
+            let value = ack[3]
+            if uart_address(ack[1]) {
+                if ack[0] == 2 { value = m.uart.read(ack[1] & 0xfff).to_u64() } else { m.uart.write(ack[1] & 0xfff,(value & 255).to_u8()) }
+            } else if !m.device(ack[1],ack[0] == 3,ack[2],mut value)? {
+                fail mitosis.host.Refused { call: "unknown device during pause", code: -1 }
+            }
+            send(p.command,[2,value,0,0])?
+            ack = receive(p.events)?
+        }
+        if ack[0] == 6 || ack[0] == 13 || ack[0] == 14 {
+            let status: u64 = 0
+            if ack[0] == 14 { m.peers[i].online = false } else {
+                status = m.power(ack[1],ack[2],ack[3],ack[0] == 13,true)?
+            }
+            send(p.command,[2,status,0,0])?
+            ack = receive(p.events)?
+        }
+        if ack[0] != 9 || ack[1] > 1 { fail mitosis.host.Refused { call: "CPU busy during pause", code: -1 } }
+    }
+    m.states.push(mitosis.host.Cpu.freeze(m.vcpu)?)
+    for p in m.peers {
+        send(p.command,[if p.queued { 16 } else { 10 },p.pc,p.context,0])?
+        let msg = receive(p.events)?
+        if msg[0] != 10 { fail mitosis.host.Refused { call: "saving CPU", code: -1 } }
+        let data: Vec<u8> = Vec.filled(msg[1],0)
+        read_all(p.events,mut data)?
+        m.states.push(move data)
+    }
+}
+
+pub fn Machine.resume_all(mut m: Machine) needs { mitosis.host.Cpu, mitosis.host.Host } fails { mitosis.host.Refused } {
+    if m.states.len() == 0 {
+        if m.vcpu.length != 0 { for p in m.peers { send(p.command,[12,0,0,0])? } }
+        return
+    }
+    mitosis.host.Cpu.thaw(m.vcpu,m.states[0],0)?
+    let offset = mitosis.host.Cpu.offset(m.vcpu)?
+    for i in 1..m.count {
+        let p = m.peers[i-1]
+        if m.states[i].len() == 0 { send(p.command,[15,offset,0,0])?; continue }
+        m.peers[i-1].online = true
+        send(p.command,[11,m.states[i].len(),offset,0])?
+        write_all(p.command,m.states[i])?
+        if receive(p.events)?[0] != 11 { fail mitosis.host.Refused { call: "restoring CPU", code: -1 } }
+    }
+    m.raise_lines()?
+    for i in 1..m.count { if m.states[i].len() > 0 { send(m.peers[i-1].command,[12,0,0,0])? } }
+    m.states.clear()
+}

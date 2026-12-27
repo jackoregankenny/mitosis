@@ -1,0 +1,83 @@
+/// Reads an ARM64 Image, a relocatable 64-bit x86 bzImage or a Linux x86-64 ELF.
+namespace mitosis.kernel
+
+@derive(std.Show)
+pub enum Error { NotAKernel, Damaged }
+
+pub struct Segment { pub start: u64, pub at: u64, pub length: u64 }
+
+pub struct Image {
+    pub bytes: Vec<u8>
+    /// Where the kernel wants to sit, counted from a 2 MB boundary.
+    pub offset: u64
+    /// Memory it needs once running, which is more than the file holds.
+    pub size: u64
+    pub x86: bool = false
+    pub entry: u64 = 0
+    pub segments: Vec<Segment> = []
+}
+
+const MAX_IMAGE: u64 = 268_435_456
+
+priv fn le(b: [u8], at: u64, width: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..width { out |= b[at + i].to_u64() << (8 * i) }
+    out
+}
+
+priv fn parse(move bytes: Vec<u8>) -> Image fails { Error } {
+    if bytes.len() < 64 || le(bytes, 56, 4) != 0x644d_5241 { fail .NotAKernel }
+    let offset = le(bytes, 8, 8)
+    let size = le(bytes, 16, 8)
+    if size < bytes.len() || size > MAX_IMAGE || offset >= 0x20_0000 { fail .Damaged }
+    Image { bytes, offset, size }
+}
+
+/// Linux's 64-bit entry takes boot_params in RSI. Only permit ordered, disjoint
+/// physical loads above the firmware area. Unwritten bytes are zero in fresh RAM.
+priv fn elf(move bytes: Vec<u8>) -> Image fails { Error } {
+    let b = bytes.view_of()
+    if le(b, 4, 3) != 0x010102 || le(b, 16, 4) != 0x003e0002 || le(b, 20, 4) != 1 ||
+        le(b, 52, 2) != 64 || le(b, 54, 2) != 56 || b.len() > MAX_IMAGE { fail .Damaged }
+    let entry = le(b, 24, 8)
+    let off = le(b, 32, 8)
+    let count = le(b, 56, 2)
+    if off < 64 || off > b.len() || count > 256 || count * 56 > b.len() - off { fail .Damaged }
+    let end: u64 = 0x100000
+    let loaded = false
+    let segments: Vec<Segment> = []
+    for i in 0..count {
+        let h = off + 56*i
+        if le(b, h, 4) != 1 { continue }
+        let start = le(b, h + 8, 8)
+        let at = le(b, h + 24, 8)
+        let length = le(b, h + 32, 8)
+        let memory = le(b, h + 40, 8)
+        if at < end || at > MAX_IMAGE || memory > MAX_IMAGE - at || length > memory ||
+            start > b.len() || length > b.len() - start { fail .Damaged }
+        if entry >= at && entry < at + length { loaded = true }
+        end = at + memory
+        segments.push(Segment { start, at, length })
+    }
+    if !loaded { fail .Damaged }
+    Image { bytes, offset: 0, size: end, x86: true, entry, segments }
+}
+
+/// Accepts a plain `Image`, or the gzip-packed EFI file that distributions ship.
+pub fn open(move file: Vec<u8>) -> Image fails { Error } {
+    if file.len() < 64 { fail .NotAKernel }
+    if le(file, 0, 4) == 0x464c457f { return elf(move file)? }
+    if file.len() >= 0x268 && le(file, 0x202, 4) == 0x5372_6448 {
+        let skip = (le(file, 0x1f1, 1) + 1) * 512
+        let size = le(file, 0x260, 4)
+        if le(file, 0x206, 2) < 0x20c || le(file, 0x236, 1) & 1 == 0 || file[0x234] == 0 ||
+            skip + 512 >= file.len() || size < file.len() - skip || size > MAX_IMAGE { fail .Damaged }
+        return Image { bytes: file, offset: 0x100_0000, size, x86: true }
+    }
+    if le(file, 4, 4) != 0x676d_697a { return parse(move file)? }
+    let at = le(file, 8, 4)
+    let len = le(file, 12, 4)
+    if at + len > file.len() || !file.view_of()[24..29].eq(b"gzip\0") { fail .Damaged }
+    let raw = std.compress.gzip.decompress(file.view_of()[at..at + len], MAX_IMAGE) catch { _e => fail .Damaged }
+    parse(move raw)?
+}

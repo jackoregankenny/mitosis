@@ -1,0 +1,110 @@
+/// How the host talks to the agent inside a machine: frames of a kind, a length and that many bytes.
+///
+///   h Hello                     sets the clock                       answer: d
+///   x Exec, then i* z           runs a program, i and z are its input    answer: (o | e)* then x Exit
+///   r File                      reads a file                         answer: o* then d
+///   w File, then i* z           writes a file                        answer: d
+///   n Adopt                     prepares for E2B's clients           answer: d
+///   p                           speaks E2B's protocol from here on   answer: d then HTTP
+///   t Door                      joins a port from here on            answer: d then its bytes
+///
+/// Any request can be answered with f and a reason instead. Closing the connection ends the program.
+namespace mitosis.wire
+
+/// The port that the agent listens on, inside the machine.
+pub const PORT: u16 = 777
+pub const MOST: u64 = 1 << 20
+
+@derive(std.Json)
+pub struct Hello { pub now_us: u64 }
+
+@derive(std.Json)
+pub struct Exec { pub cmd: Vec<str>, pub env: Vec<str>, pub cwd: str, pub timeout_ms: u64 }
+
+@derive(std.Json)
+pub struct Exit { pub code: u64, pub signal: u64, pub timed_out: bool }
+
+@derive(std.Json)
+pub struct File { pub path: str, pub mode: u64 }
+
+@derive(std.Json)
+pub struct Adopt { pub env: Map<str, str>, pub cwd: str = "" }
+
+@derive(std.Json)
+pub struct Door { pub port: u16 }
+
+pub struct Frame { pub kind: u8, pub body: Vec<u8> }
+
+pub fn push(mut out: std.bytes.Bytes, kind: u8, body: [u8]) {
+    out.push_byte(kind)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+}
+
+/// Bytes that have arrived, taken out as whole frames.
+pub struct Inbox {
+    priv bytes: std.bytes.Bytes
+    priv from: u64
+    /// The other side does not speak this protocol.
+    pub broken: bool
+}
+
+pub fn Inbox.new() -> Inbox { Inbox { bytes: std.bytes.Bytes.new(), from: 0, broken: false } }
+
+pub fn Inbox.partial(b: Inbox) -> bool { b.from < b.bytes.len() }
+
+pub fn Inbox.add(mut b: Inbox, more: [u8]) {
+    if b.from > 0 {
+        b.bytes.consume(b.from)
+        b.from = 0
+    }
+    b.bytes.push_bytes(more)
+}
+
+pub fn Inbox.next(mut b: Inbox) -> Option<Frame> {
+    let (kind, body, used) = {
+        let r = std.bytes.Reader.new(b.bytes.view_of()[b.from..])
+        let kind = r.u8()?
+        let len = r.u32_le()?.to_u64()
+        if len > MOST {
+            b.broken = true
+            return .None
+        }
+        (kind, std.slice.to_vec(r.take(len)?), len + 5)
+    }
+    b.from += used
+    .Some(Frame { kind, body })
+}
+
+test "frames survive arriving in pieces" {
+    let out = std.bytes.Bytes.new()
+    push(mut out, 'o', b"hello")
+    push(mut out, 'z', b"")
+    let b = Inbox.new()
+    let kinds = std.bytes.Bytes.new()
+    for i in 0..out.len() {
+        b.add(out.view_of()[i..i + 1])
+        while b.next() is .Some(f) {
+            kinds.push_byte(f.kind)
+            kinds.push_bytes(f.body)
+        }
+    }
+    assert kinds.view_of().eq(b"ohelloz")
+    b.add([1, 255, 255, 255, 255])
+    assert b.next() is .None && b.broken
+}
+
+test "requests are JSON" {
+    let e = Exec { cmd: ["sh", "-c", "echo \"é\""], env: ["A=1"], cwd: "/", timeout_ms: 5 }
+    let back = std.json.decode<Exec>(std.json.encode(e))?
+    assert back.cmd[2] == "echo \"é\"" && back.timeout_ms == 5
+}
+
+test "a partial frame does not retain previous frames" {
+    let b = Inbox.new()
+    b.add(['o'])
+    for _i in 0..100u64 {
+        b.add([0, 0, 0, 0, 'o'])
+        assert b.next().is_some() && b.bytes.len() == 6
+    }
+}

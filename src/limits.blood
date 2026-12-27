@@ -1,0 +1,195 @@
+namespace mitosis.limits
+
+@derive(std.Json)
+pub struct Bucket {
+    pub size: u64
+    pub refill_time: u64
+    pub one_time_burst: Option<u64>
+}
+
+@derive(std.Json)
+pub struct Config {
+    pub bandwidth: Option<Bucket> = .None
+    pub ops: Option<Bucket> = .None
+}
+
+@derive(std.Json)
+pub struct Balance {
+    pub credit: u64 = 0
+    pub debt: u64 = 0
+    pub fraction: u64 = 0
+}
+
+@derive(std.Json)
+pub struct State {
+    pub bytes: Balance = Balance {}
+    pub ops: Balance = Balance {}
+}
+
+pub struct Limit {
+    pub config: Config = Config {}
+    pub state: State = State {}
+    pub blocked: bool = false
+    pub due: u64 = 0
+    pub last: u64 = 0
+}
+
+priv fn initial(b: Bucket) -> Balance { Balance { credit: b.size + (b.one_time_burst ?? 0) } }
+
+pub fn Limit.update(mut l: Limit, c: Config) {
+    l.due = 0
+    if c.bandwidth is .Some(b) { l.config.bandwidth = .Some(b.clone()); l.state.bytes = initial(b) }
+    if c.ops is .Some(b) { l.config.ops = .Some(b.clone()); l.state.ops = initial(b) }
+}
+
+priv fn Balance.refill(mut s: Balance, b: Bucket, elapsed: u64) {
+    if b.size == 0 || b.refill_time == 0 || s.credit >= b.size { return }
+    let period = b.refill_time * 1000
+    // Divide before multiplying. The remainder product may need 74 bits.
+    let periods = elapsed / period
+    if periods > s.debt / b.size + 1 { s.credit = b.size; s.debt = 0; s.fraction = 0; return }
+    let add = periods * b.size
+    let rest = elapsed % period
+    if rest <= 1000000000 {
+        let scaled = rest * b.size + s.fraction
+        add += scaled / period
+        s.fraction = scaled % period
+    } else {
+        let bits = b.size
+        let whole: u64 = 0
+        let remainder = rest
+        while bits > 0 {
+            if bits & 1 != 0 {
+                s.fraction += remainder
+                add += whole + s.fraction / period
+                s.fraction = s.fraction % period
+            }
+            remainder *= 2
+            whole = whole * 2 + remainder / period
+            remainder = remainder % period
+            bits = bits >> 1
+        }
+    }
+    if add < s.debt { s.debt -= add; return }
+    s.credit = std.num.min(b.size, s.credit + (add - s.debt))
+    s.debt = 0
+    if s.credit == b.size { s.fraction = 0 }
+}
+
+priv fn Balance.ready(s: Balance, b: Bucket, amount: u64) -> bool {
+    b.size == 0 || b.refill_time == 0 || (s.debt == 0 && s.credit >= std.num.min(amount, b.size))
+}
+
+priv fn Balance.spend(mut s: Balance, b: Bucket, amount: u64) {
+    if b.size == 0 || b.refill_time == 0 { return }
+    if amount > s.credit { s.debt = amount - s.credit; s.credit = 0 } else { s.credit -= amount }
+}
+
+pub fn Limit.take(mut l: Limit, bytes: u64) -> bool needs { mitosis.host.Host } {
+    l.blocked = false
+    if l.config.bandwidth.is_none() && l.config.ops.is_none() { return true }
+    let now = mitosis.host.Os.micros()
+    let elapsed = if l.last > 0 && now > l.last { now - l.last } else { 0 }
+    l.last = now
+    if l.config.bandwidth is .Some(b) { l.state.bytes.refill(b, elapsed) }
+    if l.config.ops is .Some(b) { l.state.ops.refill(b, elapsed) }
+    let delay: u64 = 0
+    if l.config.bandwidth is .Some(b) { delay = l.state.bytes.wait_for(b, bytes) }
+    if l.config.ops is .Some(b) { delay = std.num.max(delay, l.state.ops.wait_for(b, 1)) }
+    if delay > 0 { l.blocked = true; l.due = now + delay; return false }
+    if l.config.bandwidth is .Some(b) { l.state.bytes.spend(b, bytes) }
+    if l.config.ops is .Some(b) { l.state.ops.spend(b, 1) }
+    true
+}
+
+priv fn Balance.wait_for(s: Balance, b: Bucket, amount: u64) -> u64 {
+    if s.ready(b, amount) { return 0 }
+    let low: u64 = 1
+    let high: u64 = 2147483647
+    while low < high {
+        let mid = (low + high) / 2
+        let trial = s.clone()
+        trial.refill(b, mid * 1000)
+        if trial.ready(b, amount) { high = mid } else { low = mid + 1 }
+    }
+    low * 1000
+}
+
+pub fn Limit.deadline(l: Limit) -> u64 { if l.blocked { l.due } else { 0xffff_ffff_ffff_ffff } }
+
+pub fn Limit.freeze(l: Limit, mut out: std.bytes.Bytes, now: u64) {
+    let elapsed = if l.last > 0 && now > l.last { now - l.last } else { 0 }
+    let state = l.state.clone()
+    if l.config.bandwidth is .Some(b) { state.bytes.refill(b, elapsed) }
+    if l.config.ops is .Some(b) { state.ops.refill(b, elapsed) }
+    for s in [state.bytes.clone(), state.ops.clone()] {
+        out.push_u64_le(s.credit)
+        out.push_u64_le(s.debt)
+        out.push_u64_le(s.fraction)
+    }
+}
+
+priv fn balance(mut r: std.bytes.Reader) -> Option<Balance> {
+    let credit = r.u64_le()?
+    let debt = r.u64_le()?
+    let fraction = r.u64_le()?
+    if credit > 20000000000 || debt > 1099511627776 || fraction > 1000000000000 { return .None }
+    .Some(Balance { credit, debt, fraction })
+}
+
+pub fn Limit.thaw(mut l: Limit, mut r: std.bytes.Reader) -> Option<()> {
+    l.state.bytes = balance(mut r)?
+    l.state.ops = balance(mut r)?
+    .Some(())
+}
+
+pub fn Limit.enabled(l: Limit) -> bool {
+    if l.config.bandwidth is .Some(b) { if b.size > 0 && b.refill_time > 0 { return true } }
+    if l.config.ops is .Some(b) { if b.size > 0 && b.refill_time > 0 { return true } }
+    false
+}
+
+test "a burst is spent once, including across restore" {
+    let c = Config { bandwidth: .Some(Bucket { size: 100, refill_time: 1000, one_time_burst: .Some(50) }) }
+    let l = Limit {}
+    l.update(c)
+    let .Some(bucket) = c.bandwidth else { assert false; return }
+    assert l.state.bytes.credit == 150
+    l.state.bytes.spend(bucket, 140)
+    let bytes = std.bytes.Bytes.new()
+    l.freeze(mut bytes, 0)
+    let reader = std.bytes.Reader.new(bytes.view_of())
+    let restored = Limit {}
+    restored.update(c)
+    assert restored.thaw(mut reader).is_some()
+    assert restored.state.bytes.credit == 10
+    restored.state.bytes.refill(bucket, 500000)
+    assert restored.state.bytes.credit == 60
+    restored.state.bytes.refill(bucket, 1000000)
+    assert restored.state.bytes.credit == 100
+}
+
+test "a transfer larger than a bucket delays the next transfer" {
+    let b = Bucket { size: 100, refill_time: 100, one_time_burst: .None }
+    let s = initial(b)
+    assert s.ready(b, 250)
+    s.spend(b, 250)
+    s.refill(b, 150000)
+    assert !s.ready(b, 1)
+    s.refill(b, 1000)
+    assert s.ready(b, 1)
+}
+
+test "long periods, exact wake and settled snapshot" {
+    let b = Bucket { size: 10000000000, refill_time: 1000000000, one_time_burst: .None }
+    let l = Limit {}
+    l.update(Config { bandwidth: .Some(b.clone()) })
+    assert l.deadline() == 0xffff_ffff_ffff_ffff
+    l.state.bytes.credit = 0
+    l.last = 1
+    assert l.state.bytes.wait_for(b, 5000000000) == 500000000000
+    let out = std.bytes.Bytes.new()
+    l.freeze(mut out, 500000000001)
+    let r = std.bytes.Reader.new(out.view_of())
+    assert r.u64_le() == .Some(5000000000)
+}

@@ -1,0 +1,33 @@
+/// A screen for guests: host memory that both sides see. The guest draws into it whenever it likes, and the host looks.
+/// Word 0 counts frames, twice each: it is odd while one is being drawn.
+namespace mitosis.screen
+
+const SIZE: u64 = 0x1_8000
+/// 256 colours of four bytes, then 320 by 200 pixels of one byte, starting here.
+priv const PICTURE: u64 = 0x1000
+priv const PIXELS: u64 = 0x2000
+const WIDTH: u64 = 320
+const HEIGHT: u64 = 200
+/// A picture as `Screen.look` copies it: colours and pixels, with nothing between them.
+const LOOK: u64 = 1024 + WIDTH * HEIGHT
+
+@derive(Copy)
+pub struct Screen { pub at: u64 }
+
+/// Frames finished so far.
+pub fn Screen.frames(s: Screen) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(s.at).read_at(0) / 2 }
+
+/// Copies one whole picture to `to`. False if the guest kept drawing over it: `to` may then hold parts of two.
+pub fn Screen.look(s: Screen, to: u64) -> bool needs { mitosis.host.Host, std.Unsafe } {
+    let words = std.ffi.Ptr.from_raw<u32>(s.at)
+    for _try in 0..200 {
+        let before = words.read_at(0)
+        std.sync.fence(.SeqCst)
+        if before & 1 == 1 { continue }
+        let _ = mitosis.host.Libc.copy(to, s.at + PICTURE, 1024)
+        let _ = mitosis.host.Libc.copy(to + 1024, s.at + PIXELS, WIDTH * HEIGHT)
+        std.sync.fence(.SeqCst)
+        if words.read_at(0) == before { return true }
+    }
+    false
+}

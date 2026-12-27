@@ -1,0 +1,721 @@
+/// A memory budget for all the machines of a server together.
+///
+/// One process, the warden, watches it. It outlives the server like the machines do, and ends after the last of them.
+/// It measures from outside what each machine has, so nothing depends on what a guest says or does:
+///
+///   room runs short   idle machines are asked for their caches, then busy ones
+///   room runs out     machines that are still growing are held: they stand still, and lose nothing
+///   there is room     held machines go on, and what was asked for is handed back
+///
+/// It never waits for a machine. Orders are sent and forgotten, and their effect shows in the figures.
+namespace mitosis.pool
+
+/// Every machine can have this much at any time, whatever the others do.
+pub const PROMISE: u64 = 32 << 20
+pub const SMALLEST: u64 = 256 << 20
+priv const MB: u64 = 1 << 20
+/// The most that one processor was seen to take in a microsecond, and how many may do so at once.
+priv const SPEED: u64 = 13_000
+// Cover the sampling interval at peak speed, then add the measured in-flight growth.
+priv const RESERVE: u64 = SPEED * SHORTEST * 1000
+/// Microseconds from a look until a machine that it holds stands still, with a margin.
+priv const REACTION: u64 = 4000
+/// Milliseconds between two looks.
+priv const SHORTEST: u64 = 2
+priv const LONGEST: u64 = 250
+/// Microseconds.
+priv const SECOND: u64 = 1_000_000
+priv const TURN: u64 = 30_000_000
+/// Left to a guest for its caches. With less than half of this it gets back what it was asked for, `STEP` by `STEP`.
+priv const SPARE: u64 = 32 << 20
+priv const STEP: u64 = 64 << 20
+
+/// The answer to a request for room.
+@derive(std.Json)
+priv struct Answer { ok: bool, text: str = "" }
+
+@derive(std.Json)
+priv struct Member { id: str, memory_bytes: u64, memory_max_bytes: u64, balloon_bytes: u64, wanted_balloon_bytes: u64, idle: bool, held: bool, stubborn: bool, recovery_failed: bool }
+
+@derive(std.Json)
+priv struct Status {
+    limit_bytes: u64
+    used_bytes: u64
+    /// Kept for machines that have not taken all they were promised, or that are being made.
+    promised_bytes: u64
+    free_bytes: u64
+    /// roomy, short (memory is being asked for) or full (machines are held)
+    state: str
+    /// Requests for machines that wait for room.
+    waiting: u64
+    /// The most that was ever seen in use.
+    peak_bytes: u64
+    machines: Vec<Member>
+}
+
+struct Mate {
+    id: str
+    /// 0 if nobody answered for it, at `sought_at`.
+    pid: i32 = 0
+    sought_at: u64 = 0
+    /// Its gauge, open: see `mitosis.machine.Machine.show`.
+    gauge: i32 = -1
+    g: [u64; 16] = [0; 16]
+    /// Its footprint, and that with what it hides, now and at the last look.
+    shown: u64 = 0
+    used: u64 = 0
+    before: u64 = 0
+    /// Its footprint when it last measured itself, and how often it had.
+    weighed: u64 = 0
+    measured: u64 = 0
+    worked: u64 = 0
+    worked_at: u64 = 0
+    idle: bool = true
+    gone: bool = false
+    held: bool = false
+    /// Since when.
+    held_at: u64 = 0
+    /// When it last took more.
+    grown_at: u64 = 0
+    baseline: u64 = 0
+    /// It was let go only to give something back, and is held again if it takes more than this. 0 if not.
+    leash: u64 = 0
+    leash_until: u64 = 0
+    /// When it last got each kind of order. 0 for the first once it was let go.
+    hold_at: u64 = 0
+    weigh_at: u64 = 0
+    question_at: u64 = 0
+    squeeze_at: u64 = 0
+    /// What was in its balloon at `squeeze_at`.
+    was: u64 = 0
+    /// It did not do as asked, and is not asked again until then.
+    generation: u64 = 0
+    retry_at: u64 = 0
+    stubborn_until: u64 = 0
+}
+
+/// A client that wants machines. While the connection is open, their room is taken.
+struct Seat { fd: i32, count: u64, bytes: u64, until: u64, granted: bool }
+
+struct Warden {
+    generation: u64 = 0
+    valid: bool = false
+    recovering: bool = true
+    limit: u64
+    mates: Vec<Mate>
+    seats: Vec<Seat>
+    used: u64 = 0
+    promised: u64 = 0
+    peak: u64 = 0
+    released_at: u64 = 0
+    /// Whose turn it is to grow while others are held, and since when.
+    turn: str = ""
+    turn_at: u64 = 0
+    looked_at: u64 = 0
+    /// What all of them could take before an order to stand still has its effect, at the speed of the last look.
+    rush: u64 = 0
+    over_since: u64 = 0
+}
+
+/// Below this, nothing may grow. It has to last until the next look, for all that may begin to grow at once.
+priv fn Warden.least(w: Warden) -> u64 {
+    let live: u64 = 0
+    for m in w.mates { if !m.gone { live += 1 } }
+    std.num.max(std.num.min(std.num.max(w.limit / 32, 32 * MB), 256 * MB), live * RESERVE)
+}
+
+/// Below this, machines are asked to give memory back.
+priv fn Warden.low(w: Warden) -> u64 { std.num.max(std.num.min(std.num.max(w.limit / 8, 64 * MB), 1024 * MB), 2 * w.least()) }
+
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+priv fn Warden.free(w: Warden) -> u64 { less(w.limit, w.used + w.promised) }
+
+/// "8G", "512M" or a number of bytes.
+pub fn size(text: str) -> Option<u64> {
+    if text.len() == 0 { return .None }
+    let last = text.byte(text.len() - 1)
+    let shift: u64 = match last {
+        'G' | 'g' => 30
+        'M' | 'm' => 20
+        _ => 0
+    }
+    let n = std.num.parse_u64(if shift == 0 { text } else { text[..text.len() - 1] }) catch { _e => return .None }
+    if n > (1 << 44) >> shift { .None } else { .Some(n << shift) }
+}
+
+/// Tells a machine's keeper something, without waiting for it to be done.
+pub fn generation() -> u64 needs { mitosis.host.Host } {
+    let .Some((_, inode)) = mitosis.outside.identity("pool.sock", false) else { return 0 }
+    inode
+}
+
+priv fn tell(gen: u64, id: str, order: str) needs { mitosis.host.Host } {
+    if mitosis.sock.reach_file("machines/$id/control") is .Some(fd) {
+        let _ = mitosis.host.Libc.write(fd, std.bytes.of_str("${mitosis.host.Os.micros() + 500_000} pool $gen $order\n"))
+        let _ = mitosis.host.Libc.close(fd)
+    }
+}
+
+/// Shares a lock until the result is closed. POOL.md has the order of the locks.
+pub fn share(lock: str) -> i32 needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    let fd = mitosis.outside.open(lock, .Appending)?
+    if mitosis.host.Libc.flock(fd, 1) == 0 { return fd }
+    let _ = mitosis.host.Libc.close(fd)
+    fail mitosis.console.Failure { text: "cannot lock $lock" }
+}
+
+/// Keeps a starting server from clearing making/ until the draft in there is published or used.
+pub fn draft() -> i32 needs { mitosis.host.Host } fails { mitosis.console.Failure } { share("draft.lock")? }
+
+/// Takes a lock alone, or gives up at `deadline`. Never blocks in the kernel, so it cannot be part of a deadlock.
+priv fn alone(fd: i32, deadline: u64) -> bool needs { mitosis.host.Host } {
+    let none: [u64; 1] = [0]
+    while mitosis.host.Libc.flock(fd, 6) != 0 {
+        if mitosis.host.Os.micros() >= deadline { return false }
+        let _ = mitosis.host.Libc.poll(mut none, 0, 10)
+    }
+    true
+}
+
+/// The figures of a machine, or zeros.
+pub fn read_gauge(fd: i32) -> [u64; 16] needs { mitosis.host.Host } {
+    let bytes: [u8; 128] = [0; 128]
+    let out: [u64; 16] = [0; 16]
+    if fd < 0 || mitosis.host.Libc.seek(fd, 0, 0) != 0 || mitosis.host.Libc.read(fd, mut bytes) != 128 { return out }
+    let r = std.bytes.Reader.new(bytes)
+    for i in 0..16u64 { out[i] = r.u64_le() ?? 0 }
+    out
+}
+
+/// Finds the process behind a machine.
+priv fn Mate.seek(mut m: Mate, now: u64) needs { mitosis.host.Host } {
+    m.sought_at = now
+    // A stopped keeper may have a full socket backlog. Its lock still names it.
+    m.pid = mitosis.serve.keeper(m.id)
+    m.gone = m.pid == 0
+    if m.gauge < 0 { m.gauge = mitosis.outside.open("machines/${m.id}/gauge", .Reading) catch { _e => -1 } }
+}
+
+/// Notices machines that came and went. Those that are off have no process, and cost nothing.
+priv fn Warden.meet(mut w: Warden, now: u64) needs { std.sys.Fs, mitosis.host.Host } {
+    w.valid = false
+    let here: Vec<str> = []
+    for e in std.sys.Fs.list("machines") catch { _e => return } { here.push(e.name.clone()) }
+    w.valid = true
+    let i: u64 = 0
+    while i < w.mates.len() {
+        if here.contains(w.mates[i].id) {
+            i += 1
+            continue
+        }
+        if w.mates[i].gauge >= 0 { let _ = mitosis.host.Libc.close(w.mates[i].gauge) }
+        let _ = try w.mates.swap_remove(i)
+    }
+    for id in here {
+        let known = false
+        for m in w.mates { if m.id == id { known = true } }
+        if known { continue }
+        w.mates.push(Mate { id: id.clone(), generation: w.generation })
+    }
+    for m in mut w.mates { if (m.pid <= 0 || m.gauge < 0) && (m.sought_at == 0 || now - m.sought_at > SECOND) { m.seek(now) } }
+}
+
+fn Mate.uncertain(mut m: Mate, owner: i32) {
+    if owner == 0 { m.gone = true; m.pid = 0; m.used = 0 }
+    if owner > 0 { m.pid = owner }
+}
+
+fn Mate.growth(mut m: Mate, now: u64) {
+    if m.baseline == 0 { m.baseline = m.used; return }
+    if m.used < m.baseline { m.baseline = m.used }
+    if m.used >= m.baseline + MB / 4 {
+        m.grown_at = now
+        m.baseline = m.used
+    }
+}
+
+/// Looks at every machine.
+priv fn Warden.look(mut w: Warden, now: u64) needs { mitosis.host.Host, std.Unsafe } {
+    w.used = 0
+    w.promised = 0
+    let grown: u64 = 0
+    for m in mut w.mates {
+        m.before = m.used
+        if m.gone { m.used = 0; continue }
+        let before = mitosis.serve.keeper(m.id)
+        m.shown = if before > 1 && before == m.pid { mitosis.host.Os.footprint(before) } else { 0 }
+        let owner = mitosis.serve.keeper(m.id)
+        if m.shown == 0 || owner != before {
+            w.valid = false
+            m.uncertain(owner)
+            if m.gone { continue }
+            w.used += m.used
+            w.promised += less(PROMISE, m.used)
+            continue
+        }
+        let sample = read_gauge(m.gauge)
+        if sample[mitosis.machine.GAUGE_RAM] == 0 { w.valid = false } else { m.g = sample }
+        // Its keeper may be busy, and is not told again at once.
+        m.held = m.g[mitosis.machine.GAUGE_HELD] != 0 || less(now, m.hold_at) < SECOND / 10
+        m.used = m.shown + m.g[mitosis.machine.GAUGE_HIDDEN]
+        if m.g[mitosis.machine.GAUGE_MEASURED] != m.measured {
+            m.measured = m.g[mitosis.machine.GAUGE_MEASURED]
+            m.weighed = m.shown
+        }
+        if now - m.worked_at > SECOND / 5 {
+            let worked = mitosis.host.Os.worked(m.pid)
+            m.idle = less(worked, m.worked) * 20 < now - m.worked_at
+            m.worked = worked
+            m.worked_at = now
+        }
+        w.used += m.used
+        w.promised += less(PROMISE, m.used)
+        if m.before != 0 { grown += less(m.used, m.before) }
+        m.growth(now)
+    }
+    w.rush = grown * REACTION / std.num.max(now - w.looked_at, 1000)
+    w.looked_at = now
+    for s in w.seats { if s.granted { w.promised += s.bytes } }
+    w.peak = std.num.max(w.peak, w.used)
+}
+
+/// Whether the machine takes orders: it was made by a version that has a gauge, and runs.
+priv fn Mate.able(m: Mate) -> bool { !m.gone && m.g[mitosis.machine.GAUGE_RAM] != 0 }
+
+/// Its guest can be asked for memory.
+priv fn Mate.soft(m: Mate) -> bool { m.able() && m.g[mitosis.machine.GAUGE_LIVE] != 0 }
+
+priv fn Mate.balloon(m: Mate) -> u64 { m.g[mitosis.machine.GAUGE_BALLOON] }
+
+/// Caches that the guest says it could drop.
+priv fn Mate.caches(m: Mate) -> u64 {
+    std.num.min(less(less(m.g[mitosis.machine.GAUGE_AVAILABLE], m.g[mitosis.machine.GAUGE_FREE]), SPARE), less(m.used, PROMISE))
+}
+
+/// What its guest has freed, and the host does not have back yet. Linux reports that only every two seconds.
+priv fn Mate.fresh(m: Mate) -> u64 { less(m.used + m.g[mitosis.machine.GAUGE_FREE] + m.balloon(), m.g[mitosis.machine.GAUGE_RAM]) }
+
+/// Whether its guest has too little to work with. That it says so may be a lie, and does no harm: it can still be held.
+priv fn Mate.starved(m: Mate) -> bool {
+    m.g[mitosis.machine.GAUGE_TARGET] != 0 && m.g[mitosis.machine.GAUGE_AVAILABLE] < SPARE / 2 && m.g[mitosis.machine.GAUGE_TOLD_AT] > m.squeeze_at + SECOND / 10
+}
+
+priv fn Mate.squeeze(mut m: Mate, bytes: u64, now: u64) needs { mitosis.host.Host } {
+    m.squeeze_at = now
+    m.was = m.balloon()
+    tell(m.generation, m.id, "squeeze $bytes")
+}
+
+/// Holds those that would use up what is left.
+priv fn Warden.hold(mut w: Warden, now: u64) needs { mitosis.host.Host } {
+    let free = less(w.free(), w.rush)
+    let few = w.least()
+    if free >= few { return }
+    let count: u64 = 0
+    for m in w.mates { if !m.gone { count += 1 } }
+    let fair = w.limit / std.num.max(count, 1)
+    let growing: Vec<u64> = []
+    let largest: u64 = 0
+    let greedy = false
+    for i in 0..w.mates.len() {
+        let m = w.mates[i]
+        if !m.able() || m.held || (w.used > w.limit && m.idle && m.soft() && now - w.over_since < 2 * SECOND) || m.used <= PROMISE || (w.used <= w.limit && (m.grown_at != now || (m.leash != 0 && m.used <= m.leash))) { continue }
+        growing.push(i)
+        if m.used > w.mates[largest].used || growing.len() == 1 { largest = i }
+        if m.used > fair { greedy = true }
+    }
+    for i in growing {
+        // Those with less than their share are only held if that is not enough.
+        if w.free() < few / 2 || w.mates[i].used > fair || (!greedy && i == largest && w.free() < few) {
+            w.mates[i].held = true
+            w.mates[i].hold_at = now
+            w.mates[i].held_at = now
+            // It had its chance.
+            if w.mates[i].leash != 0 { w.mates[i].stubborn_until = now + 5 * SECOND }
+            w.mates[i].leash = 0
+            tell(w.generation, w.mates[i].id, "hold")
+        }
+    }
+}
+
+/// Lets held machines go on, the smallest first. Until half of the memory is free they take turns, each until it has not
+/// grown for a second, but no longer than `TURN`: if they shared what there is, all could end up stuck halfway.
+priv fn Warden.release(mut w: Warden, now: u64) needs { mitosis.host.Host } {
+    let free = w.free()
+    let few = w.least()
+    let tried = false
+    for m in mut w.mates {
+        if m.leash != 0 && (now > m.leash_until || (now - m.held_at > SECOND / 5 && m.balloon() + 4 * MB > m.g[mitosis.machine.GAUGE_TARGET])) { m.leash = 0 }
+        if m.leash != 0 { tried = true }
+    }
+    let best = w.mates.len()
+    let tight = free < w.limit / 2
+    for i in 0..w.mates.len() {
+        let m = w.mates[i]
+        if m.id != w.turn || m.gone || now - w.turn_at > TURN || (!m.held && now - std.num.max(m.grown_at, w.released_at) > SECOND) { continue }
+        if tight && !m.held { return }
+        if tight { best = i }
+    }
+    if now - w.released_at < SECOND / 20 { return }
+    if best == w.mates.len() {
+        w.turn = ""
+        for i in 0..w.mates.len() {
+            if w.mates[i].gone || !w.mates[i].held { continue }
+            if best == w.mates.len() || w.mates[i].used < w.mates[best].used { best = i }
+        }
+    }
+    if best < w.mates.len() && free >= few + 8 * MB {
+        w.released_at = now
+        w.mates[best].leash = 0
+        w.mates[best].hold_at = 0
+        if w.turn == "" {
+            w.turn = w.mates[best].id.clone()
+            w.turn_at = now
+        }
+        tell(w.generation, w.mates[best].id, "release")
+        return
+    }
+    // One that says it has memory to spare gets the chance to return it, which it cannot do while it stands still.
+    // Until its balloon has overtaken its programs it still grows, so only one at a time does this, and only so far.
+    if tried || free < std.num.max(few / 2, 40 * MB) { return }
+    for m in mut w.mates {
+        if m.gone || !m.held || !m.soft() || now - m.held_at < SECOND / 2 || now < m.stubborn_until { continue }
+        if m.caches() + m.fresh() < SPARE { continue }
+        w.released_at = now
+        m.held_at = now
+        m.hold_at = 0
+        m.leash = m.used + std.num.min(free - 24 * MB, 32 * MB)
+        m.leash_until = now + 3 * SECOND
+        m.squeeze(m.balloon() + less(m.g[mitosis.machine.GAUGE_AVAILABLE], SPARE), now)
+        tell(m.generation, m.id, "release")
+        return
+    }
+}
+
+/// Asks for as much as is missing: idle machines first, and of those the ones that can spare the most.
+priv fn Warden.squeeze(mut w: Warden, missing: u64, now: u64) needs { mitosis.host.Host } {
+    // What macOS counts twice is not in use at all, so that is cleared up first.
+    let wait = false
+    for m in mut w.mates {
+        if !m.able() || m.held { continue }
+        if m.shown > m.weighed + 16 * MB && now - m.weigh_at > SECOND {
+            m.weigh_at = now
+            tell(m.generation, m.id, "measure")
+        }
+        if m.weigh_at > 0 && now - m.weigh_at < SECOND / 5 && m.shown > m.weighed + 16 * MB { wait = true }
+        if m.soft() && less(now, m.g[mitosis.machine.GAUGE_TOLD_AT]) > SECOND / 2 && now - m.question_at > SECOND / 4 {
+            m.question_at = now
+            tell(m.generation, m.id, "question")
+        }
+    }
+    if wait { return }
+    let missing = missing
+    for idle in [true, false] {
+        while missing > 0 {
+            let best = w.mates.len()
+            for i in 0..w.mates.len() {
+                let m = w.mates[i]
+                if !m.soft() || m.held || m.idle != idle || now < m.stubborn_until || now - m.squeeze_at < SECOND / 2 || less(now, m.g[mitosis.machine.GAUGE_TOLD_AT]) > SECOND { continue }
+                if m.caches() + m.fresh() < 4 * MB { continue }
+                if best == w.mates.len() || m.caches() + m.fresh() > w.mates[best].caches() + w.mates[best].fresh() { best = i }
+            }
+            if best == w.mates.len() { break }
+            // The guest gives its free pages first, and of those the ones it freed last. Its caches come after all of them.
+            let fresh = w.mates[best].fresh()
+            let take = std.num.min(w.mates[best].caches() + fresh, missing)
+            let more = if take <= fresh { take } else { w.mates[best].g[mitosis.machine.GAUGE_FREE] + take - fresh }
+            // Every page in the balloon costs the guest a little of its own.
+            if take < more / 32 {
+                w.mates[best].stubborn_until = now + 5 * SECOND
+                continue
+            }
+            let to = w.mates[best].balloon() + more
+            w.mates[best].squeeze(to, now)
+            missing = less(missing, take)
+        }
+    }
+}
+
+/// Hands back what was asked for, and notices who did not give it.
+priv fn Warden.relax(mut w: Warden, now: u64) needs { mitosis.host.Host } {
+    let free = w.free()
+    let low = w.low()
+    for m in mut w.mates {
+        let target = m.g[mitosis.machine.GAUGE_TARGET]
+        if !m.able() || m.held || target == 0 { continue }
+        if !m.idle && now - m.question_at > SECOND / 10 {
+            m.question_at = now
+            tell(m.generation, m.id, "question")
+        }
+        // A guest without memory would spend all its time looking for some. If there is none, it is held instead.
+        if m.starved() {
+            m.squeeze(less(std.num.min(m.balloon(), target), STEP), now)
+            m.stubborn_until = now + 3 * SECOND
+            continue
+        }
+        if now - m.squeeze_at < SECOND / 2 { continue }
+        if free > 2 * low { m.squeeze(0, now) } else if m.balloon() + 4 * MB < target && now - m.squeeze_at > 3 * SECOND {
+            // Whatever is in there now is what it can give.
+            if m.balloon() <= m.was + MB { m.stubborn_until = now + 30 * SECOND }
+            m.squeeze(m.balloon(), now)
+        }
+    }
+}
+
+priv fn answer(fd: i32, a: Answer) needs { mitosis.host.Host } { let _ = mitosis.host.Libc.write(fd, std.bytes.of_str("${std.json.encode(a)}\n")) }
+
+priv fn mb(bytes: u64) -> u64 { bytes / MB }
+
+/// Grants room in the order in which it was asked for, or says why there is none.
+priv fn Warden.admit(mut w: Warden) needs { mitosis.host.Host } {
+    let i: u64 = 0
+    let blocked = false
+    while i < w.seats.len() {
+        if w.seats[i].granted {
+            i += 1
+            continue
+        }
+        let bytes = w.seats[i].bytes
+        let incoming = w.seats[i].count
+        for seat in w.seats { if seat.granted { incoming += seat.count } }
+        let now = mitosis.host.Os.micros()
+        if now < w.seats[i].until && w.valid && !w.recovering && !blocked && w.free() >= bytes + w.least() + incoming * RESERVE {
+            w.seats[i].granted = true
+            w.promised += bytes
+            answer(w.seats[i].fd, Answer { ok: true })
+        } else if now >= w.seats[i].until {
+            let live: u64 = 0
+            for m in w.mates { if !m.gone { live += 1 } }
+            answer(w.seats[i].fd, Answer { ok: false, text: "the memory pool is full: $live machines use ${mb(w.used)} MB of ${mb(w.limit)}, ${mb(w.promised)} MB are promised, and ${w.seats[i].count} more need ${mb(bytes)} MB with ${mb(w.least())} to spare. Delete machines, or wait with wait_s" })
+            let _ = mitosis.host.Libc.close(w.seats[i].fd)
+            let _ = try w.seats.remove(i)
+            continue
+        } else { blocked = true }
+        i += 1
+    }
+}
+
+priv fn Warden.status(w: Warden, now: u64) -> str {
+    let all: Vec<Member> = []
+    let held = false
+    for m in w.mates {
+        if m.gone { continue }
+        if m.held { held = true }
+        all.push(Member {
+            id: m.id.clone(), memory_bytes: m.used, memory_max_bytes: m.g[mitosis.machine.GAUGE_RAM], balloon_bytes: m.balloon()
+            wanted_balloon_bytes: m.g[mitosis.machine.GAUGE_TARGET], idle: m.idle, held: m.held, stubborn: now < m.stubborn_until, recovery_failed: m.g[mitosis.machine.GAUGE_FAILED] != 0
+        })
+    }
+    let waiting: u64 = 0
+    for s in w.seats { if !s.granted { waiting += 1 } }
+    let state = if !w.valid || w.recovering || held || w.free() < w.least() { "full" } else if w.free() < w.low() { "short" } else { "roomy" }
+    std.json.encode(Status { limit_bytes: w.limit, used_bytes: w.used, promised_bytes: w.promised, free_bytes: w.free(), state, waiting, peak_bytes: w.peak, machines: all })
+}
+
+/// Someone from the server: "status", or "room COUNT BYTES MS".
+priv fn Warden.hear(mut w: Warden, fd: i32, now: u64) needs { mitosis.host.Host } {
+    mitosis.sock.patient(fd, 1)
+    let buf: [u8; 128] = [0; 128]
+    let n = mitosis.host.Libc.read(fd, mut buf)
+    let words = std.text.from_utf8_lossy(buf[..std.num.max(n, 0).to_u64()]).trim().split(" ")
+    if words.len() == 4 && words[0] == "room" {
+        let ms = std.num.min(std.num.parse_u64(words[3]) ?? 0, 86_400_000)
+        w.seats.push(Seat { fd, count: std.num.min(std.num.parse_u64(words[1]) ?? 1, 1000000), bytes: std.num.min(std.num.parse_u64(words[2]) ?? 0, 1 << 44), until: now + ms * 1000, granted: false })
+        return
+    }
+    if words[0] == "retire" { mitosis.host.Libc.exit(0) }
+    if words[0] == "status" { let _ = mitosis.http.send(fd, std.bytes.of_str(w.status(now))) }
+    let _ = mitosis.host.Libc.close(fd)
+}
+
+/// Milliseconds until the pool could be used up, if everyone tried.
+priv fn Warden.pause(w: Warden) -> u64 {
+    let able: u64 = 0
+    for m in w.mates { if !m.gone && !m.held { able += 1 } }
+    if able == 0 && w.seats.len() == 0 { return LONGEST }
+    let spare = less(w.free(), w.least() / 2)
+    std.num.max(std.num.min(spare / (SPEED * std.num.max(able, 1)) / 1000, LONGEST), SHORTEST)
+}
+
+priv fn watch(gen: u64, gate: i32, limit: u64, door: i32, server: i32) needs { std.sys.Fs, mitosis.host.Host, std.Unsafe } {
+    let w = Warden { limit, generation: gen, mates: [], seats: [] }
+    while generation() == gen {
+        // A launcher and all its unpublished children share the lock across fork.
+        if w.recovering && mitosis.host.Libc.flock(gate, 6) == 0 {
+            let _ = mitosis.host.Libc.flock(gate, 8)
+            w.recovering = false
+        }
+        let now = mitosis.host.Os.micros()
+        w.meet(now)
+        if w.valid { w.look(now) }
+        if w.valid {
+            if w.used > limit {
+                if w.over_since == 0 { w.over_since = now }
+                if now - w.over_since >= 5 * SECOND {
+                    let largest = PROMISE
+                    let victim = ""
+                    for m in w.mates {
+                        if now >= m.retry_at && m.held && m.used > largest { largest = m.used; victim = m.id.clone() }
+                    }
+                    if victim != "" {
+                        for m in mut w.mates { if m.id == victim { m.retry_at = now + 30 * SECOND } }
+                        tell(gen, victim, "hibernate")
+                    }
+                    w.over_since = now
+                }
+            } else { w.over_since = 0 }
+            w.hold(now)
+            w.release(now)
+            w.relax(now)
+            let waiting: u64 = 0
+            for s in w.seats { if !s.granted { waiting += s.bytes } }
+            let wanted = w.low() + w.low() / 2 + waiting
+            if w.free() < w.low() + waiting { w.squeeze(wanted - w.free(), now) }
+        }
+        if generation() != gen { return }
+        w.admit()
+        let alive = false
+        for m in w.mates { if !m.gone { alive = true } }
+        if w.valid && !w.recovering && !alive && mitosis.host.Libc.kill(server, 0) != 0 { return }
+
+        let fds: Vec<u64> = [door.to_u64() | (1 << 32)]
+        for s in w.seats { fds.push(s.fd.to_u64() | (1 << 32)) }
+        let count = fds.len().to_u32()
+        let _ = mitosis.host.Libc.poll(mut fds, count, w.pause().to_i32())
+        // A client only says something once more: that it is gone.
+        for i in 1..fds.len() {
+            let k = fds.len() - 1 - i
+            if fds[k + 1] >> 48 == 0 { continue }
+            let _ = mitosis.host.Libc.close(w.seats[k].fd)
+            let _ = try w.seats.remove(k)
+        }
+        if fds[0] >> 48 != 0 && mitosis.sock.accept(door) is .Some(fd) { w.hear(fd, mitosis.host.Os.micros()) }
+    }
+}
+
+/// Replace the listener only after the new process has bound its own socket. `first` is for a server that starts, whose
+/// budget may be new. Later ones only replace a warden that died, and must not wait.
+pub fn begin(limit: u64, listeners: [i32], first: bool) -> i32 needs { std.sys.Fs, mitosis.host.Host, std.Unsafe } fails { mitosis.console.Failure } {
+    let gate = mitosis.outside.open("launch.lock", .Appending)?
+    defer { let _ = mitosis.host.Libc.close(gate) }
+    let deadline = mitosis.host.Os.micros() + if first { 10_000_000 } else { 0 }
+    // Machines that were let in earlier count too, so they register first, and no others until the socket has changed.
+    if first && limit != 0 && !alone(gate, deadline) {
+        fail mitosis.console.Failure { text: "machines are still being started, so the new memory budget cannot be checked: try again" }
+    }
+    if limit != 0 {
+        if limit < SMALLEST { fail mitosis.console.Failure { text: "a pool needs at least ${mb(SMALLEST)}M" } }
+        let live: u64 = 0
+        for e in std.sys.Fs.list("machines") catch { _e => fail mitosis.console.Failure { text: "cannot list machines" } } {
+            if mitosis.serve.keeper(e.name) != 0 { live += 1 }
+        }
+        if live * (PROMISE + RESERVE) > limit { fail mitosis.console.Failure { text: "pool too small for existing machines and reserve" } }
+    }
+    // A keeper that obeys the last warden to the end of its machine shares this. The warden changes before or after that.
+    let turn = mitosis.outside.open("pool.lock", .Appending)?
+    defer { let _ = mitosis.host.Libc.close(turn) }
+    if !alone(turn, deadline) { fail mitosis.console.Failure { text: "a machine is being saved, so the memory pool cannot change: try again" } }
+    let old = mitosis.sock.connect_file("pool.sock")
+    defer { if old is .Some(fd) { let _ = mitosis.host.Libc.close(fd) } }
+    let pid: i32 = 0
+    if limit != 0 {
+        let marker = mitosis.outside.open("pool.required", .Appending)?
+        let _ = mitosis.host.Libc.close(marker)
+        mitosis.outside.unlink("pool.next")?
+        let p: [i32; 2] = [0, 0]
+        if mitosis.host.Libc.pipe(mut p) != 0 { fail mitosis.console.Failure { text: "cannot make a pipe" } }
+        let server = mitosis.host.Libc.pid()
+        pid = mitosis.host.Libc.fork()
+        if pid == 0 {
+            let _ = mitosis.host.Libc.close(p[0])
+            if old is .Some(fd) { let _ = mitosis.host.Libc.close(fd) }
+            for fd in listeners { if fd >= 0 { let _ = mitosis.host.Libc.close(fd) } }
+            let _ = mitosis.host.Libc.setsid()
+            let _ = mitosis.host.Libc.signal(13, 1)
+            if mitosis.sock.listen_file("pool.next") is .Some(door) {
+                let .Some((_, gen)) = mitosis.outside.identity("pool.next", false) else { mitosis.host.Libc.exit(1); return -1 }
+                if (mitosis.outside.rename("pool.next", "pool.sock") catch { _e => false }) {
+                    let _ = mitosis.host.Libc.write(p[1], b"1")
+                    let _ = mitosis.host.Libc.close(p[1])
+                    let _ = mitosis.host.Libc.close(turn)
+                    watch(gen, gate, limit, door, server)
+                }
+            }
+            mitosis.host.Libc.exit(0)
+        }
+        let _ = mitosis.host.Libc.close(p[1])
+        let byte: [u8; 1] = [0]
+        let n = mitosis.host.Libc.read(p[0], mut byte)
+        let _ = mitosis.host.Libc.close(p[0])
+        if n != 1 { fail mitosis.console.Failure { text: "cannot start memory warden" } }
+    }
+    if old is .Some(fd) {
+        let _ = mitosis.host.Libc.write(fd, b"retire\n")
+        mitosis.sock.patient(fd, 1)
+        let ack: [u8; 1] = [0]
+        let _ = mitosis.host.Libc.read(fd, mut ack)
+    }
+    if limit == 0 {
+        mitosis.outside.unlink("pool.sock")?
+        mitosis.outside.unlink("pool.required")?
+        if (std.sys.Fs.exists("pool.required") ?? true) || (std.sys.Fs.exists("pool.sock") ?? true) {
+            fail mitosis.console.Failure { text: "cannot leave the memory pool" }
+        }
+        let none: Vec<std.sys.DirEntry> = []
+        for e in std.sys.Fs.list("machines") catch { _e => none } { tell(0, e.name, "standalone") }
+    }
+    pid
+}
+
+/// What the pool has to say as JSON, or `.None` if there is none.
+pub fn status() -> Option<str> needs { mitosis.host.Host } {
+    let fd = mitosis.sock.connect_file("pool.sock")?
+    let _ = mitosis.host.Libc.write(fd, b"status\n")
+    let all = mitosis.outside.read_all(fd)
+    let _ = mitosis.host.Libc.close(fd)
+    if all.len() == 0 { .None } else { .Some(std.text.from_utf8_lossy(all)) }
+}
+
+/// Takes room for `count` new machines, `bytes` together, waiting up to `seconds`. Close the result once they exist.
+/// Returns the seat (-1 without a pool) and the shared launch lock.
+pub fn room(count: u64, bytes: u64, seconds: u64) -> (i32, i32) needs { std.sys.Fs, mitosis.host.Host } fails { mitosis.console.Failure } {
+    let gen = generation()
+    let gate = mitosis.outside.open("launch.lock", .Appending)?
+    let .Some(fd) = mitosis.sock.connect_file("pool.sock") else {
+        if mitosis.host.Libc.flock(gate, 1) == 0 && !(std.sys.Fs.exists("pool.required") ?? true) { return (-1, gate) }
+        let _ = mitosis.host.Libc.close(gate)
+        fail mitosis.console.Failure { text: "the memory warden is restarting" }
+    }
+    // Without a wait there is still a second, in which others can give memory back. The answer has one or two more to arrive.
+    mitosis.sock.patient(fd, std.num.min(seconds + 2, 86402).to_i32())
+    let _ = mitosis.host.Libc.write(fd, std.bytes.of_str("room $count $bytes ${std.num.max(seconds * 1000, 1000)}\n"))
+    let buf: [u8; 1024] = [0; 1024]
+    let n = mitosis.host.Libc.read(fd, mut buf)
+    let a = std.json.decode_bytes<Answer>(buf[..std.num.max(n, 0).to_u64()]) catch { _e => Answer { ok: false, text: "the memory pool does not answer" } }
+    if a.ok && mitosis.host.Libc.flock(gate, 1) == 0 && gen != 0 && generation() == gen { return (fd, gate) }
+    let _ = mitosis.host.Libc.close(gate)
+    let _ = mitosis.host.Libc.close(fd)
+    fail mitosis.console.Failure { text: a.text }
+}
+
+test "sizes" {
+    assert size("8G") == .Some(8 << 30) && size("512M") == .Some(512 << 20) && size("1000000") == .Some(1_000_000)
+    for bad in ["", "G", "8T", "-1", "1.5G", "99999999999G"] { assert size(bad).is_none() }
+}
+
+test "a failed measurement keeps the charge until the lock is free" {
+    let m = Mate { id: "sample", pid: 20, used: 80 * MB }
+    m.uncertain(-1)
+    assert !m.gone && m.used == 80 * MB
+    m.uncertain(20)
+    assert !m.gone && m.used == 80 * MB && m.pid == 20
+    m.uncertain(0)
+    assert m.gone && m.used == 0 && m.pid == 0
+}
+
+test "slow growth carries across samples" {
+    let m = Mate { id: "sample", baseline: PROMISE, used: PROMISE }
+    for i in 1..17u64 { m.used += 16384; m.growth(i) }
+    assert m.grown_at == 16
+}

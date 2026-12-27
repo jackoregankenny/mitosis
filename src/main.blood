@@ -1,0 +1,301 @@
+/// The command line.
+namespace mitosis
+
+priv const USAGE: str = """
+mitosis run KERNEL INITRD              boot Linux with its console on this terminal
+mitosis freeze KERNEL INITRD DIR       boot, wait for the prompt, and freeze the machine into DIR
+mitosis fork DIR                       carry on from DIR on this terminal, as a new machine
+mitosis fork DIR COUNT COMMAND         run COMMAND in COUNT copies at once ({} is the copy's number)
+mitosis show KERNEL INITRD COUNT FILE  play a machine with a screen, split it into COUNT while it runs, record to FILE
+mitosis serve DIR [KERNEL INITRD]      keep machines in DIR and take orders over HTTP, on the socket DIR/api.sock
+mitosis [--on HOST] mcp DIR           give an agent machines over stdio
+mitosis [--on HOST] call DIR TOOL JSON  call one tool
+mitosis [--on HOST] shell DIR ID      open a terminal in a running machine
+mitosis firecracker --api-sock PATH    be one machine with Firecracker's API and options, as far as they go
+mitosis build, saved, new, exec ...    use a running server: mitosis new, by itself, tells more
+mitosis handoff | move | tell | login  agents in machines: see docs/live.md, or --help after any of them
+
+run, freeze, and serve the first time:
+  --cpus COUNT      start with 1 to 32 CPUs (default 1)
+  --disk FILE       give the machine this disk
+  --net             give it a network
+  --port HOST:GUEST and open port HOST of this Mac to it
+freeze:
+  --setup COMMAND   run this before freezing (repeatable)
+  --durable         wait until DIR is on the drive, and fail if the drive does not take it
+fork:
+  --port BASE:GUEST open port BASE+n of this Mac to copy n (a single copy gets BASE)
+  --keep            leave the copies running until Ctrl-C
+serve:
+  --listen PORT     serve on this port of 127.0.0.1 too, to those who send the token in DIR/token
+  --memory SIZE     let all machines together have this much memory, such as 8G (see POOL.md)
+  --e2b PORT        serve E2B's clients on this port of 127.0.0.1, with DIR/token for their API key (see SANDBOX.md)
+"""
+
+priv const CMDLINE: str = "console=ttyS0 quiet panic=-1 page_reporting.page_reporting_order=4"
+priv const PROMPT: str = "mitosis# "
+priv const RAM: u64 = 536_870_912
+/// macOS gives this many address spaces to virtual machines, across all programs.
+priv const MOST: u64 = 120
+
+priv fn image(kernel: str, initrd: str) -> mitosis.machine.Boot
+    needs { std.sys.Fs } fails { mitosis.console.Failure } {
+    let packed = std.sys.Fs.read(kernel) catch { _e => fail mitosis.console.Failure { text: "cannot read $kernel" } }
+    let disk = std.sys.Fs.read(initrd) catch { _e => fail mitosis.console.Failure { text: "cannot read $initrd" } }
+    let image = mitosis.kernel.open(move packed) catch {
+        _e => fail mitosis.console.Failure { text: "$kernel is not an supported Linux kernel" }
+    }
+    mitosis.machine.Boot { kernel: image, initrd: disk, cmdline: CMDLINE, ram: RAM }
+}
+
+priv fn boot(kernel: str, initrd: str, o: Options) -> mitosis.machine.Machine
+    needs { std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host } fails { mitosis.console.Failure } {
+    let b = image(kernel, initrd)?
+    b.cpus = o.cpus
+    let with = mitosis.machine.Fittings {}
+    if o.disk != "" { with.disks.push(mitosis.outside.disk(mitosis.outside.open(o.disk, .Both)?)?) }
+    if o.net { with.nets.push(mitosis.outside.net(mitosis.outside.name_server(), o.doors)?) }
+    with.balloon = true
+    try { mitosis.machine.Machine.boot(b, mitosis.host.guest_memory(b.ram)?, move with)? } catch {
+        mitosis.host.Refused { call, code } => fail mitosis.console.refused(mitosis.host.Refused { call, code })
+        e => fail mitosis.console.explain(e)
+    }
+}
+
+priv fn freeze(kernel: str, initrd: str, dir: str, o: Options)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.console.Failure } {
+    let begun = mitosis.host.Os.micros()
+    let m = boot(kernel, initrd, o)?
+    let seen = std.bytes.Bytes.new()
+    mitosis.console.run_until(mut m, PROMPT, mut seen)?
+    let booted = mitosis.host.Os.micros()
+    for c in o.setup {
+        seen.clear()
+        m.type_in(std.bytes.of_str("$c\n"))
+        mitosis.console.run_until(mut m, PROMPT, mut seen)?
+        std.sys.Stdio.eprintln(std.text.from_utf8_lossy(seen.view_of()).replace("\r", "").trim())
+    }
+    let ready = mitosis.host.Os.micros()
+    let state = m.freeze() catch { e => fail mitosis.console.refused(e) }
+    std.sys.Fs.make_dir_all(dir) catch { _e => fail mitosis.console.Failure { text: "cannot make $dir" } }
+    // O_WRONLY | O_CREAT | O_EXCL: copies may still be running from an older file, so it is never written over.
+    let fd = mitosis.outside.open("$dir/memory", .New)?
+    if o.disk != "" {
+        if o.durable { mitosis.outside.flush(o.disk)? }
+        mitosis.outside.clone_file(o.disk, "$dir/disk")?
+        if o.durable { mitosis.outside.flush("$dir/disk")? }
+    }
+    m.save_memory(fd) catch { e => fail mitosis.console.refused(e) }
+    let good = !o.durable || mitosis.host.Os.flush(fd)
+    let _ = mitosis.host.Libc.close(fd)
+    if !good { fail mitosis.console.Failure { text: "the drive did not take $dir/memory" } }
+    std.sys.Fs.write("$dir/state", state) catch { _e => {
+        // Without its state nobody takes the folder for a frozen machine.
+        mitosis.outside.unlink("$dir/state")?
+        fail mitosis.console.Failure { text: "cannot write $dir/state" }
+    } }
+    if o.durable {
+        try {
+            for path in ["$dir/state", dir.clone(), "$dir/.."] { mitosis.outside.flush(path)? }
+        } catch { mitosis.console.Failure { text } => {
+            mitosis.outside.unlink("$dir/state")?
+            fail mitosis.console.Failure { text }
+        } }
+    }
+    let done = mitosis.host.Os.micros()
+    std.sys.Stdio.eprintln("booted in ${(booted - begun) / 1000} ms, frozen in ${(done - ready) / 1000} ms")
+}
+
+priv fn thawed(dir: str, o: Options) -> mitosis.clones.Source
+    needs { mitosis.host.Cpu, std.sys.Fs, mitosis.host.Host } fails { mitosis.console.Failure } {
+    let bytes = std.sys.Fs.read("$dir/state") catch { _e => fail mitosis.console.Failure { text: "cannot read $dir/state" } }
+    let .Some(f) = mitosis.machine.Frozen.parse(bytes) else {
+        fail mitosis.console.Failure { text: "$dir/state is damaged or from another version" }
+    }
+    if o.doors.len() > 0 && !f.has_net { fail mitosis.console.Failure { text: "$dir was frozen without a network" } }
+    let names_to = if f.has_net { mitosis.outside.name_server() } else { 0 }
+    mitosis.clones.Source { frozen: f, memory: mitosis.outside.open("$dir/memory", .Reading)?, dir: dir.clone(), names_to, doors: o.doors.clone() }
+}
+
+priv fn ms(us: u64) -> str { std.text.fmt_f64_fixed(us.to_f64() / 1000.0, 1) }
+
+priv fn many(dir: str, count: u64, command: str, o: Options) -> bool
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.console.Failure } {
+    let begun = mitosis.host.Os.micros()
+    let source = thawed(dir, o)?
+    let (clones, hold) = mitosis.clones.run(source, PROMPT, command, count, begun, o.keep)?
+    if !o.keep { mitosis.clones.end(hold) }
+    let good: u64 = 0
+    let last: u64 = 0
+    let alone: Vec<u64> = []
+    let memory: u64 = 0
+    for c in clones {
+        std.sys.Stdio.eprintln("${c.number}\t${ms(c.answered)} ms\t${if c.ok { "" } else { "FAILED: " }}${c.reply}")
+        if c.ok { good += 1 }
+        last = std.num.max(last, c.answered)
+        alone.push(c.alone)
+        memory += c.memory
+    }
+    alone.sort()
+    if clones.len() > 0 {
+        std.sys.Stdio.eprintln("$good of $count answered, all within ${ms(last)} ms; median copy ${ms(alone[alone.len() / 2])} ms, ${std.text.fmt_f64_fixed(memory.to_f64() / clones.len().to_f64() / 1048576.0, 1)} MB each")
+    }
+    if o.keep {
+        for d in o.doors { std.sys.Stdio.eprintln("ports ${d.host.to_u64() + 1} to ${d.host.to_u64() + count} of 127.0.0.1 reach port ${d.guest} of copies 1 to $count") }
+        std.sys.Stdio.eprintln("Ctrl-C stops them")
+        // The copies hold the other end, so this waits until they are gone.
+        let status: [i32; 1] = [0]
+        while mitosis.host.Libc.wait(mut status) > 0 {}
+    }
+    good == count
+}
+
+priv struct Options {
+    cpus: u64 = 1
+    disk: str = ""
+    net: bool = false
+    doors: Vec<mitosis.net.Door> = []
+    setup: Vec<str> = []
+    keep: bool = false
+    durable: bool = false
+    listen: u16 = 0
+    e2b: u16 = 0
+    memory: u64 = 0
+    rest: Vec<str> = []
+}
+
+priv fn options(args: Vec<str>) -> Options fails { mitosis.console.Failure } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("--") {
+            o.rest.push(a)
+            continue
+        }
+        if a == "--net" { o.net = true } else if a == "--keep" { o.keep = true } else if a == "--durable" { o.durable = true } else {
+            if i == args.len() { fail mitosis.console.Failure { text: "$a needs a value" } }
+            let v = args[i].clone()
+            i += 1
+            match a {
+                "--cpus" => {
+                    o.cpus = std.num.parse_u64(v) ?? 0
+                    if o.cpus < 1 || o.cpus > 32 { fail mitosis.console.Failure { text: "--cpus takes 1 to 32" } }
+                }
+                "--disk" => { o.disk = v }
+                "--setup" => o.setup.push(v)
+                "--memory" => {
+                    let .Some(n) = mitosis.pool.size(v) else { fail mitosis.console.Failure { text: "--memory takes a size like 8G or 512M, not $v" } }
+                    if n < mitosis.pool.SMALLEST { fail mitosis.console.Failure { text: "a pool needs at least 256M" } }
+                    o.memory = n
+                }
+                "--listen" | "--e2b" => {
+                    let n = std.num.parse_u64(v) ?? 0
+                    if n == 0 || n > 65535 { fail mitosis.console.Failure { text: "$v is not a port" } }
+                    if a == "--e2b" { o.e2b = n.to_u16() } else { o.listen = n.to_u16() }
+                }
+                "--port" => {
+                    let .Some(d) = mitosis.outside.door(v) else { fail mitosis.console.Failure { text: "--port takes HOST:GUEST, not $v" } }
+                    o.doors.push(d)
+                    o.net = true
+                }
+                _ => fail mitosis.console.Failure { text: "there is no option $a" }
+            }
+        }
+    }
+    o
+}
+
+fn command(all: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.console.Failure } {
+    if all.len() >= 3 && all[0] == "--on" { return mitosis.remote.run(all[1], all[2..])? }
+    if all.len() == 4 && all[0] == "mcp" && all[1] == "--on" { return mitosis.remote.run(all[2], ["mcp", all[3].clone()])? }
+    if all.len() == 2 && all[0] == "mcp" { return mitosis.mcp.serve(all[1]) }
+    if all.len() == 4 && all[0] == "call" { return mitosis.mcp.once(all[1], all[2], all[3])? }
+    if all.len() == 3 && all[0] == "shell" { return mitosis.mcp.shell(all[1], all[2], [])? }
+    if all.len() == 1 && all[0] == "--version" { let _ = mitosis.http.send(1, b"Mitosis\n"); return 0 }
+    // Firecracker's options are its own.
+    if all.len() > 0 && all[0] == "firecracker" { return mitosis.firecracker.main_with(all[1..]) }
+    if all.len() > 0 && (all[0].starts_with("--") || all[0] == "-h") && !["--disk", "--net", "--port", "--setup", "--keep", "--listen", "--e2b"].to_vec().contains(all[0]) {
+        return mitosis.firecracker.main_with(all)
+    }
+    let o = options(all)?
+    let args = o.rest.clone()
+    let n = args.len()
+    if o.durable && (n != 4 || args[0] != "freeze") { fail mitosis.console.Failure { text: "--durable is for freeze. With serve, each snapshot can ask for it: {\"durable\": true}" } }
+    if n == 3 && args[0] == "run" {
+        let m = boot(args[1], args[2], o)?
+        mitosis.console.attach(mut m)?
+        return 0
+    }
+    if n == 4 && args[0] == "freeze" {
+        freeze(args[1], args[2], args[3], o)?
+        return 0
+    }
+    if n == 2 && args[0] == "fork" {
+        let source = thawed(args[1], o)?
+        let m = mitosis.clones.wake(source, 0)?
+        m.type_in(b"\n")
+        mitosis.console.attach(mut m)?
+        return 0
+    }
+    if n == 4 && args[0] == "fork" {
+        let count = std.num.parse_u64(args[2]) ?? 0
+        if count == 0 || count > MOST { fail mitosis.console.Failure { text: "COUNT must be from 1 to $MOST" } }
+        return if many(args[1], count, args[3], o)? { 0 } else { 1 }
+    }
+    if (n == 2 || n == 4) && args[0] == "serve" {
+        // These paths mean what they say only before the server moves into its folder.
+        let first: Vec<mitosis.machine.Boot> = []
+        let disk = o.disk.clone()
+        if n == 4 {
+            let base = image(args[2], args[3])?
+            base.cpus = o.cpus
+            first.push(move base)
+            if disk != "" { disk = std.sys.Fs.resolve(disk) catch { _e => fail mitosis.console.Failure { text: "cannot open ${o.disk}" } } }
+        }
+        mitosis.serve.settle(args[1])?
+        if !(std.sys.Fs.exists("snapshots/base") ?? false) {
+            if n != 4 { fail mitosis.console.Failure { text: "${args[1]} is new, so say which KERNEL and INITRD to start from" } }
+            mitosis.serve.found(first[0], disk, PROMPT)?
+        }
+        if n == 4 { mitosis.serve.keep_boot(first[0], disk, PROMPT)? }
+        mitosis.serve.serve(o.listen, o.e2b, o.memory)?
+        return 0
+    }
+    if n == 5 && args[0] == "show" {
+        let count = std.num.parse_u64(args[3]) ?? 0
+        if count == 0 || count > MOST { fail mitosis.console.Failure { text: "COUNT must be from 1 to $MOST" } }
+        let memory = mitosis.outside.open("${args[4]}.memory", .NewBoth)?
+        mitosis.outside.unlink("${args[4]}.memory")?
+        let film = mitosis.outside.open(args[4], .Over)?
+        let b = image(args[1], args[2])?
+        let s = mitosis.show.run(b, memory, film, count)?
+        std.sys.Fs.write("${args[4]}.times", std.bytes.of_str(s)) catch { _e => fail mitosis.console.Failure { text: "cannot write ${args[4]}.times" } }
+        std.sys.Stdio.eprintln(s.trim())
+        return 0
+    }
+    std.sys.Stdio.eprintln(USAGE.trim())
+    2
+}
+
+/// What every host's `main` does.
+pub fn begin() -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.tasks.Tasks, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } {
+    let _ = mitosis.host.Libc.signal(13, 1)
+    try {
+        let args = std.os.args()
+        // Commands for a running server are in typed.blood.
+        if mitosis.serve.typed(args)? is .Some(code) { code } else if mitosis.live.typed(args)? is .Some(result) { result } else { command(args)? }
+    } catch {
+        mitosis.console.Failure { text } => {
+            std.sys.Stdio.eprintln("mitosis: $text")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, mitosis.host.Libc, mitosis.mac.Hv, mitosis.mac.Darwin, mitosis.mac.MacOs, mitosis.mac.HvCpu, std.Unsafe } { begin() }
+}

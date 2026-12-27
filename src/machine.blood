@@ -1,0 +1,499 @@
+/// The machine: its memory map, its boot, and the loop that answers the guest.
+namespace mitosis.machine
+
+const UART: u64 = 0x0900_0000
+fn uart_address(address: u64) -> bool { (address >= UART && address < UART + 0x1000) || (address >= 0x40002000 && address < 0x40003000) }
+const UART_SPI: u32 = 1
+/// A page whose first 16 bytes name this copy of the machine. Linux reseeds its random numbers when they change.
+const IDENTITY: u64 = 0x0a00_0000
+const IDENTITY_SPI: u32 = 2
+/// Pixels, in memory that the host shares. Only machines made with a screen have it: see `mitosis.screen`.
+const SCREEN: u64 = 0x0b00_0000
+const DISK: u64 = 0x0c00_0000
+const DISK_SPI: u32 = 3
+const NET: u64 = 0x0c10_0000
+const NET_SPI: u32 = 4
+const VSOCK: u64 = 0x0c20_0000
+const VSOCK_SPI: u32 = 5
+const BALLOON: u64 = 0x0c40_0000
+/// After the network, entropy and GPIO interrupts.
+const BALLOON_SPI: u32 = 22
+/// Disks beyond the first follow it, a page apart, and their interrupts follow everything else's.
+pub const DISKS: u64 = 8
+/// A PL031 clock: it tells the guest the date.
+const CLOCK: u64 = 0x0d00_0000
+const PAGE: u64 = 16384
+const RAM: u64 = 0x8000_0000
+const MB: u64 = 0x10_0000
+
+pub struct Boot {
+    pub cpus: u64 = 1
+    pub kernel: mitosis.kernel.Image
+    pub initrd: Vec<u8>
+    pub cmdline: str
+    pub ram: u64
+}
+
+/// What a machine has beyond a processor, memory and a serial port.
+pub struct Fittings {
+    pub rng: Vec<mitosis.virtio.Device> = []
+    pub profile: mitosis.templates.Profile = mitosis.templates.Profile {}
+    /// Host memory for a screen, or 0 for none.
+    pub screen: u64 = 0
+    /// `DISKS` at most. The guest finds them in this order.
+    pub disks: Vec<mitosis.disk.Disk> = []
+    /// Up to eight network cards and one vsock.
+    pub nets: Vec<mitosis.net.Net> = []
+    pub vsocks: Vec<mitosis.vsock.Vsock> = []
+    /// A way for the guest to give memory back. A copy has one if the frozen machine did.
+    pub balloon: bool = false
+    pub huge: bool = false
+}
+
+@derive(std.Show)
+pub enum Error {
+    TooSmall
+    Unhandled { what: str, syndrome: u64, pc: u64, address: u64 }
+}
+
+/// Why `Machine.run` came back.
+@derive(Copy, std.Eq, std.Show)
+pub enum Event {
+    /// `Cpu.kick` interrupted it.
+    Kicked
+    More
+    /// The guest wrote to its console: see `Machine.take_output`.
+    Printed
+    Off
+    Reset
+}
+
+@derive(Copy)
+struct Layout { initrd: u64, initrd_end: u64, dtb: u64 }
+
+priv fn layout(b: Boot) -> Layout fails { Error } {
+    let kernel_end = RAM + b.kernel.offset + b.kernel.size
+    let initrd = (kernel_end + 2 * MB - 1) / (2 * MB) * (2 * MB)
+    let end = initrd + b.initrd.len()
+    let span = if b.kernel.x86 { std.num.min(b.ram, mitosis.virtio.LOW_RAM) } else { b.ram }
+    if span < 2 * MB { fail .TooSmall }
+    let dtb = RAM + span - 2 * MB
+    if end > dtb { fail .TooSmall }
+    Layout { initrd, initrd_end: end, dtb }
+}
+
+/// Whether the kernel and initrd fit in the memory they are to have.
+pub fn Boot.fits(b: Boot) -> bool { (try layout(b)).is_ok() }
+
+/// The interrupt of disk `i`.
+priv fn net_spi(i: u64) -> u32 { if i == 0 { NET_SPI } else if i < 4 { 12 + i.to_u32() } else { 14 + i.to_u32() } }
+
+priv fn disk_spi(i: u64) -> u32 { if i == 0 { DISK_SPI } else { VSOCK_SPI + i.to_u32() } }
+
+pub struct Machine {
+    pub count: u64 = 1
+    pub parked: bool = false
+    pub states: Vec<Vec<u8>> = []
+    pub peers: Vec<Peer> = []
+    pub serial_limit: mitosis.limits.Limit = mitosis.limits.Limit {}
+    priv armed: u64 = 0xffff_ffff_ffff_ffff
+    pub stats: mitosis.stats.Data = mitosis.stats.Data {}
+    priv vcpu: mitosis.host.Vcpu
+    priv base: u64
+    priv mem: u64
+    priv ram: u64
+    priv identity: u64
+    priv power: Power = Power {}
+    priv power_line: bool = false
+    priv uart: mitosis.uart.Uart
+    priv line: bool
+    /// A copy that has not been told so yet.
+    priv fresh: bool = false
+    priv rng: Vec<mitosis.virtio.Device>
+    priv rng_line: bool = false
+    priv disks: Vec<mitosis.disk.Disk>
+    priv disk_lines: Vec<bool>
+    priv nets: Vec<mitosis.net.Net>
+    priv net_lines: Vec<bool>
+    priv vsocks: Vec<mitosis.vsock.Vsock>
+    priv vsock_line: bool
+    pub balloons: Vec<mitosis.balloon.Balloon>
+    priv balloon_line: bool
+    /// File descriptor, -1 for anonymous RAM, -2 for a pager or huge pages.
+    priv backing: i32
+    /// See `Machine.measure` and `Machine.show`.
+    priv hidden: u64
+    priv measured: u64
+    priv weighed: u64
+    priv gauge: u64
+}
+
+/// An empty machine around `mem`. Its processor belongs to the calling thread from here on.
+priv fn assemble(count: u64, mem: u64, ram: u64, origin: u64, move with: Fittings) -> Machine needs { mitosis.host.Cpu, mitosis.host.Host } fails { mitosis.host.Refused } {
+    if count == 0 || count > 32 { fail mitosis.host.Refused { call: "invalid CPU count", code: -1 } }
+    if with.nets.len() > 8 { fail mitosis.host.Refused { call: "too many interfaces", code: -1 } }
+    if with.disks.len() > DISKS { fail mitosis.host.Refused { call: "more disks than a machine can have", code: -1 } }
+    let identity = mitosis.host.guest_memory(PAGE)?
+    let name: [u8; 16] = [0; 16]
+    mitosis.host.Os.random(mut name)
+    let _ = mitosis.host.Libc.copy_in(identity, name, 16)
+    let base: u64 = if mitosis.host.Cpu.kind() == mitosis.host.X86 { 0 } else { origin }
+    let low = if base == 0 { std.num.min(ram, mitosis.virtio.LOW_RAM) } else { ram }
+    let windows = [
+        mitosis.host.Window { host: mem, guest: base, size: low, execute: true }
+        mitosis.host.Window { host: identity, guest: if base == 0 { 0xe000_0000 } else { IDENTITY }, size: PAGE, execute: false }
+    ].to_vec()
+    // Keep slot 1 for the identity page, including for old snapshots. High RAM uses slot 2.
+    if ram > low { windows.push(mitosis.host.Window { host: mem + low, guest: mitosis.virtio.HIGH_RAM, size: ram - low, execute: true }) }
+    if with.screen != 0 { windows.push(mitosis.host.Window { host: with.screen, guest: SCREEN, size: mitosis.screen.SIZE, execute: false }) }
+    let vcpu = mitosis.host.Cpu.create(count,with.profile,windows)?
+    Machine {
+        vcpu, base, mem, ram, identity, uart: mitosis.uart.Uart.new(), line: false
+        rng: with.rng, disks: with.disks, disk_lines: Vec.filled(DISKS, false), nets: with.nets, net_lines: Vec.filled(8, false), vsocks: with.vsocks, vsock_line: false
+        balloons: if with.balloon { [mitosis.balloon.Balloon.new(ram)] } else { [] }, balloon_line: false, backing: if with.huge { -2 } else { -1 }, hidden: 0, measured: 0, weighed: 0, gauge: 0
+    }
+}
+
+/// Builds the machine in `mem`, which holds `b.ram` zeroed bytes, and loads the guest.
+pub fn Machine.boot(b: Boot, mem: u64, move with: Fittings) -> Machine needs { mitosis.host.Cpu, mitosis.host.Host } fails { Error, mitosis.host.Refused } {
+    let l = layout(b)?
+    let disks = with.disks.len()
+    let rng = with.rng.len() == 1
+    let net = with.nets.len()
+    let vsock = with.vsocks.len() == 1
+    let balloon = with.balloon
+    let m = assemble(b.cpus,mem, b.ram, RAM, move with)?
+    m.count = b.cpus
+    if b.kernel.x86 != (m.base == 0) { fail mitosis.host.Refused { call: "kernel architecture", code: -1 } }
+    if m.base == 0 {
+        boot_x86(b, mem, m.vcpu, disks, net, vsock, rng, balloon)?
+        return m
+    }
+    boot_arm(b, mem, m.vcpu, l, disks, net, vsock, rng, balloon)?
+    m
+}
+
+pub fn Machine.id(m: Machine) -> u64 { m.vcpu.id }
+
+priv fn Machine.wire(mut m: Machine) needs { mitosis.host.Cpu } fails { mitosis.host.Refused } {
+    let key = m.power.raw() & m.power.enable != 0
+    if key != m.power_line {
+        if key { m.stats.inc("gpio_pl061.interrupt_count") }
+        m.power_line = key
+        mitosis.host.Cpu.line(m.vcpu, GPIO_SPI, key)?
+    }
+    let level = m.uart.irq()
+    if level != m.line {
+        m.line = level
+        mitosis.host.Cpu.line(m.vcpu, UART_SPI, level)?
+    }
+    for i in 0..m.disks.len() {
+        let level = m.disks[i].device.interrupt != 0
+        if level != m.disk_lines[i] {
+            m.disk_lines[i] = level
+            if level { m.stats.inc("interrupts.triggers") }
+            mitosis.host.Cpu.line(m.vcpu, disk_spi(i), level)?
+        }
+    }
+    for i in 0..m.nets.len() {
+        let level = m.nets[i].device.interrupt != 0
+        if level != m.net_lines[i] {
+            m.net_lines[i] = level
+            if level { m.stats.inc("interrupts.triggers") }
+            mitosis.host.Cpu.line(m.vcpu, net_spi(i), level)?
+        }
+    }
+    for d in m.rng {
+        let level = d.interrupt != 0
+        if level != m.rng_line {
+            m.rng_line = level
+            if level { m.stats.inc("interrupts.triggers") }
+            mitosis.host.Cpu.line(m.vcpu, RNG_SPI, level)?
+        }
+    }
+    for v in m.vsocks {
+        let level = v.device.interrupt != 0
+        if level != m.vsock_line {
+            m.vsock_line = level
+            if level { m.stats.inc("interrupts.triggers") }
+            mitosis.host.Cpu.line(m.vcpu, VSOCK_SPI, level)?
+        }
+    }
+    for b in m.balloons {
+        let level = b.device.interrupt != 0
+        if level != m.balloon_line {
+            m.balloon_line = level
+            mitosis.host.Cpu.line(m.vcpu, if m.base == 0x40000000 { 13 } else { BALLOON_SPI }, level)?
+        }
+    }
+}
+
+fn Machine.guest(m: Machine) -> mitosis.virtio.Ram { mitosis.virtio.Ram { host: m.mem, base: m.base, size: m.ram } }
+
+priv fn Machine.guard_rings(mut m: Machine) {
+    // Only the vCPU thread services devices. Capture the other rings before remapping.
+    let rings: Vec<mitosis.virtio.Queue> = []
+    for d in m.disks { for q in d.device.queues { rings.push(q.clone()) } }
+    for n in m.nets { for q in n.device.queues { rings.push(q.clone()) } }
+    for v in m.vsocks { for q in v.device.queues { rings.push(q.clone()) } }
+    for d in m.rng { for q in d.queues { rings.push(q.clone()) } }
+    m.balloons[0].rings = move rings
+}
+
+priv fn Machine.continue_balloon(mut m: Machine)
+    needs { mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.host.Refused } {
+    let queue = (m.balloons[0].device.pending - 1).to_u32()
+    let ram = m.guest()
+    m.balloons[0].work(queue, ram, m.backing)?
+}
+
+/// A register access of a disk, the network card or the vsock. False if there is no such device.
+fn Machine.device(mut m: Machine, address: u64, write: bool, width: u64, mut value: u64) -> bool
+    needs { mitosis.host.Host, mitosis.host.Cpu, std.Unsafe } fails { mitosis.host.Refused } {
+    // All vCPUs see one ACPI generation event, including an exit racing pause.
+    if m.base == 0 && address == 0x608 {
+        if !write { value = if m.vcpu.generation_changed { 1 } else { 0 } }
+        if write && value & 1 != 0 && m.vcpu.generation_changed {
+            mitosis.host.Cpu.line(m.vcpu, IDENTITY_SPI, false)?
+            m.vcpu.generation_changed = false
+        }
+        return true
+    }
+    let ram = m.guest()
+    if address >= GPIO && address < GPIO + 0x1000 {
+        value = m.power.access(address - GPIO, write, (value & 255).to_u8()).to_u64()
+        return true
+    }
+    if m.base != 0 && address >= CLOCK && address < CLOCK + 0x1000 {
+        value = pl031(address)
+        return true
+    }
+    if address >= DISK && address < DISK + DISKS * 0x1000 {
+        let i = (address - DISK) / 0x1000
+        let reg = (address - DISK) % 0x1000
+        if i >= m.disks.len() || reg >= 0x200 { return false }
+        if !write {
+            value = m.disks[i].device.read(reg, width)
+            return true
+        }
+        if m.disks[i].device.write(reg, value, ram) is .Notify { .. } { m.disks[i].device.stats.inc("queue_event_count"); m.disks[i].work(ram) }
+        return true
+    }
+    if address >= NET && address < NET + 0x8000 {
+        let i = (address - NET) / 0x1000
+        let reg = (address - NET) % 0x1000
+        if i >= m.nets.len() || reg >= 0x200 { return false }
+        if !write {
+            value = m.nets[i].device.read(reg, width)
+            return true
+        }
+        match m.nets[i].device.write(reg, value, ram) {
+            .Notify { queue } => { m.nets[i].device.stats.inc(if queue == 0 { "rx_queue_event_count" } else { "tx_queue_event_count" }); m.nets[i].work(queue, ram) }
+            .Reset => m.nets[i].drop_all()
+            .Nothing => ()
+        }
+        return true
+    }
+    if address >= RNG && address < RNG + 0x200 && m.rng.len() == 1 {
+        if !write { value = m.rng[0].read(address - RNG, width); return true }
+        if m.rng[0].write(address - RNG, value, ram) is .Notify { .. } { m.rng[0].stats.inc("entropy_event_count"); random_bytes(mut m.rng[0], ram) }
+        return true
+    }
+    if address >= VSOCK && address < VSOCK + 0x200 {
+        if m.vsocks.len() == 0 { return false }
+        if !write {
+            value = m.vsocks[0].device.read(address - VSOCK, width)
+            return true
+        }
+        match m.vsocks[0].device.write(address - VSOCK, value, ram) {
+            .Notify { queue } => { m.vsocks[0].device.stats.inc(if queue == 0 { "rx_queue_event_count" } else { "tx_queue_event_count" }); m.vsocks[0].work(queue, ram) }
+            .Reset => m.vsocks[0].drop_all()
+            .Nothing => ()
+        }
+        return true
+    }
+    let balloon = if m.base == 0x40000000 { RNG } else { BALLOON }
+    if address >= balloon && address < balloon + 0x200 {
+        if m.balloons.len() == 0 { return false }
+        let reg = address - balloon
+        if !write {
+            value = m.balloons[0].device.read(reg, width)
+            return true
+        }
+        if reg == 0x104 { m.balloons[0].claim(value) } else {
+            match m.balloons[0].device.write(reg, value, ram) {
+                .Notify { queue } => {
+                    m.guard_rings()
+                    // A second CPU can notify while the previous report is incomplete.
+                    while m.balloons[0].device.pending > 0 { m.continue_balloon()? }
+                    m.balloons[0].work(queue, ram, m.backing)?
+                }
+                .Reset => m.balloons[0].drop_all()
+                .Nothing => ()
+            }
+        }
+        m.note()
+        return true
+    }
+    false
+}
+
+/// Readable when the network has something for `Machine.wake`. -1 without a network.
+pub fn Machine.events(m: Machine) -> [i32; 8] {
+    let events: [i32; 8] = [-1; 8]
+    for i in 0..m.nets.len() { events[i] = m.nets[i].kq }
+    events
+}
+
+/// The same for the vsock.
+pub fn Machine.vsock_events(m: Machine) -> i32 { if m.vsocks.len() == 1 { m.vsocks[0].kq } else { -1 } }
+
+/// Lets the network card and the vsock take in what has reached the host.
+pub fn Machine.wake(mut m: Machine) needs { mitosis.host.Host, std.Unsafe } {
+    let ram = m.guest()
+    for n in mut m.nets { n.wake(ram) }
+    for v in mut m.vsocks { v.wake(ram) }
+}
+
+pub fn Machine.deadline(m: Machine) -> u64 {
+    let due: u64 = 0xffff_ffff_ffff_ffff
+    for d in m.rng { due = std.num.min(due, d.limit.deadline()) }
+    for d in m.disks { due = std.num.min(due, d.device.limit.deadline()) }
+    for n in m.nets { due = std.num.min(std.num.min(due, n.udp_due), std.num.min(n.tx.deadline(), n.device.limit.deadline())) }
+    due
+}
+
+pub fn Machine.limited(m: Machine) -> bool {
+    for d in m.rng { if d.limit.enabled() { return true } }
+    for d in m.disks { if d.device.limit.enabled() { return true } }
+    for n in m.nets { if n.tx.enabled() || n.device.limit.enabled() { return true } }
+    false
+}
+
+pub fn Machine.run(mut m: Machine) -> Event
+    needs { mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { Error, mitosis.host.Refused } {
+    let ram = m.guest()
+    if m.balloons.len() > 0 && m.balloons[0].device.pending > 0 {
+        m.guard_rings()
+        m.continue_balloon()?
+        m.note()
+        return .More
+    }
+    let now = mitosis.host.Os.micros()
+    let more = false
+    for d in mut m.rng { if d.pending > 0 && (!d.limit.blocked || d.limit.due <= now) { random_bytes(mut d, ram); more = more || !d.limit.blocked } }
+    for d in mut m.disks { if d.device.pending > 0 && (!d.device.limit.blocked || d.device.limit.due <= now) { d.work(ram); more = more || !d.device.limit.blocked } }
+    for n in mut m.nets {
+        let tx = n.device.pending > 0 && (!n.tx.blocked || n.tx.due <= now)
+        if tx || n.udp_due <= now || n.device.limit.deadline() <= now {
+            if n.device.limit.deadline() <= now { n.device.stats.inc("rx_event_rate_limiter_count"); n.device.limit.blocked = false }
+            n.work(if tx { 1 } else { 0 }, ram)
+            more = more || (tx && !n.tx.blocked)
+        }
+    }
+    if m.armed != m.deadline() { m.armed = m.deadline(); return .More }
+    if more { return .More }
+    for v in mut m.vsocks { if v.device.pending > 0 { v.work(1, ram); return .More } }
+    loop {
+        m.wire()?
+        let source: u64 = 0
+        let event = if m.count == 1 { mitosis.host.Cpu.run(mut m.vcpu)? } else { m.next_exit(mut source)? }
+        match event {
+            .On { index, pc, context } => {
+                let status = m.power(index,pc,context,false,false)?
+                if source == 0 { mitosis.host.Cpu.psci_reply(m.vcpu,status)? } else { send(m.peers[source-1].command,[2,status,0,0])? }
+            }
+            .Affinity { index } => {
+                let status = m.power(index,0,0,true,false)?
+                if source == 0 { mitosis.host.Cpu.psci_reply(m.vcpu,status)? } else { send(m.peers[source-1].command,[2,status,0,0])? }
+            }
+            .Park => { m.parked = true; return .Kicked }
+            .Kicked => return .Kicked
+            .Off => return .Off
+            .Reset => return .Reset
+            .Strange { what, syndrome, pc, address } => fail .Unhandled { what, syndrome, pc, address }
+            .Write { address, width, value } => {
+                let start = if m.stats.enabled { mitosis.host.Os.micros() } else { 0 }
+                m.stats.inc("vcpu.exit_mmio_write")
+                if uart_address(address) {
+                    if source != 0 { send(m.peers[source-1].command,[2,0,0,0])? }
+                    if address == UART { m.stats.inc("uart.write_count") }
+                    m.uart.write(address & 0xfff, (value & 0xff).to_u8())
+                    if m.stats.enabled { m.stats.record("vcpu.exit_mmio_write_agg", mitosis.host.Os.micros() - start) }
+                    if m.uart.output.len() > 0 {
+                        if m.serial_limit.take(m.uart.output.len()) { return .Printed }
+                        m.stats.add("uart.rate_limiter_dropped_bytes", m.uart.output.len())
+                        m.uart.output.clear()
+                    }
+                } else {
+                    let given = value
+                    if !m.device(address, true, width, mut given)? { fail .Unhandled { what: "write to nothing", syndrome: 0, pc: 0, address } }
+                    if source != 0 { send(m.peers[source-1].command,[2,0,0,0])? }
+                    if m.stats.enabled { m.stats.record("vcpu.exit_mmio_write_agg", mitosis.host.Os.micros() - start) }
+                    if m.armed != m.deadline() { return .More }
+                    for b in m.balloons { if b.device.pending > 0 { return .More } }
+                    for d in m.rng { if d.pending > 0 && !d.limit.blocked { return .More } }
+                    for d in m.disks { if d.device.pending > 0 && !d.device.limit.blocked { return .More } }
+                    for n in m.nets { if n.device.pending > 0 && !n.tx.blocked { return .More } }
+                    for v in m.vsocks { if v.device.pending > 0 { return .More } }
+                }
+            }
+            .Read { address, width } => {
+                let start = if m.stats.enabled { mitosis.host.Os.micros() } else { 0 }
+                m.stats.inc("vcpu.exit_mmio_read")
+                if address == UART { m.stats.inc("uart.read_count") }
+                let value: u64 = 0
+                if uart_address(address) { value = m.uart.read(address & 0xfff).to_u64() } else if !m.device(address, false, width, mut value)? {
+                    fail .Unhandled { what: "read from nothing", syndrome: 0, pc: 0, address }
+                }
+                if source == 0 { mitosis.host.Cpu.answer(mut m.vcpu, value)? } else { send(m.peers[source-1].command, [2, value, 0, 0])? }
+                if m.stats.enabled { m.stats.record("vcpu.exit_mmio_read_agg", mitosis.host.Os.micros() - start) }
+            }
+        }
+    }
+}
+
+pub fn Machine.type_in(mut m: Machine, bytes: [u8]) { m.uart.type_in(bytes) }
+
+/// Moves what the guest printed to the end of `out`.
+pub fn Machine.take_output(mut m: Machine, mut out: std.bytes.Bytes) {
+    out.push_bytes(m.uart.output.view_of())
+    m.uart.output.clear()
+}
+
+/// The API and the vCPU run on the same thread. Preserve the negotiated queues.
+pub fn Machine.replace_disk(mut m: Machine, i: u64, fd: i32, size: u64) {
+    let replacement = mitosis.disk.Disk.new(fd, size)
+    m.stats.inc("interrupts.config_updates")
+    m.disks[i].device.stats.inc("update_count")
+    m.disks[i].fd = fd
+    m.disks[i].size = replacement.size
+    m.disks[i].device.config = replacement.device.config
+    m.disks[i].device.interrupt = m.disks[i].device.interrupt | 2
+}
+
+pub fn Machine.set_metadata(mut m: Machine, data: str) {
+    for n in mut m.nets { if n.metadata.address != 0 { n.metadata.data = data.clone() } }
+}
+
+pub fn Machine.change_rx(mut m: Machine, i: u64, c: mitosis.limits.Config) -> mitosis.limits.Config {
+    m.nets[i].device.limit.update(c)
+    m.nets[i].device.limit.config.clone()
+}
+
+pub fn Machine.change_tx(mut m: Machine, i: u64, c: mitosis.limits.Config) -> mitosis.limits.Config {
+    m.nets[i].tx.update(c)
+    m.nets[i].tx.config.clone()
+}
+
+pub fn Machine.change_disk_limit(mut m: Machine, i: u64, c: mitosis.limits.Config) -> mitosis.limits.Config {
+    m.disks[i].device.limit.update(c)
+    m.disks[i].device.limit.config.clone()
+}
+
+pub fn Machine.power_button(mut m: Machine) -> bool { m.power.press() }
+
+/// Apply the same Linux THP hint to a restored guest when requested.
+pub fn Machine.transparent(m: Machine) needs { mitosis.host.Libc } {
+    let _ = mitosis.host.Libc.advise(m.mem, m.ram, 14)
+}

@@ -1,0 +1,8 @@
+{
+  "about": "Python 3 with numpy, already imported once.",
+  "steps": ["apk add --no-cache python3 py3-numpy"],
+  "env": ["PYTHONUNBUFFERED=1", "PYTHONDONTWRITEBYTECODE=1", "OPENBLAS_NUM_THREADS=1"],
+  "cwd": "/work",
+  "warm": "python3 -c 'import numpy; numpy.ones((100, 100)) @ numpy.ones((100, 100))'",
+  "check": "python3 -c 'import numpy, os; assert numpy.arange(4).sum() == 6 and os.getcwd() == \"/work\"'"
+}

@@ -1,0 +1,37 @@
+namespace mitosis.machine
+
+pub fn Machine.enable_metrics(mut m: Machine, enabled: bool) {
+    m.stats = mitosis.stats.Data { enabled }
+    for d in mut m.disks { d.device.stats = mitosis.stats.Data { enabled } }
+    for n in mut m.nets {
+        n.device.stats = mitosis.stats.Data { enabled }
+        n.metadata.stats = mitosis.stats.Data { enabled }
+    }
+    for v in mut m.vsocks { v.device.stats = mitosis.stats.Data { enabled } }
+    for d in mut m.rng { d.stats = mitosis.stats.Data { enabled } }
+}
+
+pub fn Machine.collect(m: Machine, mut out: Map<str, u64>, disks: [str], nets: [str]) {
+    m.stats.collect(mut out, "")
+    for i in 0..m.disks.len() {
+        let pending = m.disks[i].device.pending
+        out.insert("block_${disks[i]}.remaining_reqs_count", pending)
+        let total = out.lookup("block.remaining_reqs_count") ?? 0
+        out.insert("block.remaining_reqs_count", total + pending)
+        m.disks[i].device.stats.collect(mut out, "block.")
+        m.disks[i].device.stats.collect(mut out, "block_${disks[i]}.")
+    }
+    for i in 0..m.nets.len() {
+        let pending = m.nets[i].device.pending
+        out.insert("net_${nets[i]}.tx_remaining_reqs_count", pending)
+        let total = out.lookup("net.tx_remaining_reqs_count") ?? 0
+        out.insert("net.tx_remaining_reqs_count", total + pending)
+        m.nets[i].device.stats.collect(mut out, "net.")
+        m.nets[i].device.stats.collect(mut out, "net_${nets[i]}.")
+        m.nets[i].metadata.stats.collect(mut out, "mmds.")
+    }
+    for v in m.vsocks { v.device.stats.collect(mut out, "vsock.") }
+    for d in m.rng { d.stats.collect(mut out, "entropy.") }
+}
+
+pub fn Machine.failed_update(mut m: Machine, i: u64) { m.disks[i].device.stats.inc("update_fails") }

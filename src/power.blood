@@ -1,0 +1,105 @@
+namespace mitosis.machine
+
+const GPIO: u64 = 0x0e00_0000
+const GPIO_SPI: u32 = 17
+
+fn power_nodes(mut t: mitosis.fdt.Tree) {
+    t.begin("pl061@e000000")
+    t.text("compatible", ["arm,pl061", "arm,primecell"])
+    t.wide("reg", [GPIO, 0x1000])
+    t.cells("clocks", [2])
+    t.text("clock-names", ["apb_pclk"])
+    t.cells("#gpio-cells", [2])
+    t.flag("gpio-controller")
+    t.cells("phandle", [3])
+    t.cells("interrupts", [0, GPIO_SPI, 4])
+    t.end()
+    t.begin("gpio-keys")
+    t.text("compatible", ["gpio-keys"])
+    t.begin("poweroff")
+    t.text("label", ["GPIO Key Poweroff"])
+    t.cells("linux,code", [116])
+    t.cells("gpios", [3, 0, 0])
+    t.end()
+    t.end()
+}
+
+struct Power {
+    data: u8 = 0
+    direction: u8 = 0
+    sense: u8 = 0
+    both: u8 = 0
+    event: u8 = 0
+    enable: u8 = 0
+    edges: u8 = 0
+    alternate: u8 = 0
+}
+
+fn Power.raw(p: Power) -> u8 {
+    (p.edges & ~p.sense) | (~(p.data ^ p.event) & p.sense & ~p.direction)
+}
+
+priv fn Power.drive(mut p: Power, high: bool) {
+    let level: u8 = if high { 1 } else { 0 }
+    if p.data & 1 != level && (p.both & 1 != 0 || p.event & 1 == level) { p.edges = p.edges | 1 }
+    p.data = (p.data & 0xfe) | level
+}
+
+fn Power.press(mut p: Power) -> bool {
+    if p.direction & 1 != 0 { return false }
+    p.drive(true)
+    true
+}
+
+fn Power.access(mut p: Power, reg: u64, write: bool, v: u8) -> u8 {
+    if reg >= 0x1000 || reg % 4 != 0 { return 0 }
+    if reg < 0x400 {
+        let mask = (reg / 4).to_u8()
+        if write {
+            let change = mask & p.direction
+            p.data = (p.data & ~change) | (v & change)
+            return 0
+        }
+        let result = p.data & mask
+        // Hold the press across pause until the driver samples pin zero.
+        if mask & 1 != 0 && p.direction & 1 == 0 { p.drive(false) }
+        return result
+    }
+    if write {
+        match reg {
+            0x400 => { p.direction = v }
+            0x404 => { p.sense = v }
+            0x408 => { p.both = v }
+            0x40c => { p.event = v }
+            0x410 => { p.enable = v }
+            0x41c => { p.edges = p.edges & ~v }
+            0x420 => { p.alternate = v }
+            _ => ()
+        }
+        return 0
+    }
+    let id: [u8; 8] = [0x61, 0x10, 4, 0, 0x0d, 0xf0, 5, 0xb1]
+    match reg {
+        0x400 => p.direction
+        0x404 => p.sense
+        0x408 => p.both
+        0x40c => p.event
+        0x410 => p.enable
+        0x414 => p.raw()
+        0x418 => p.raw() & p.enable
+        0x420 => p.alternate
+        _ => if reg >= 0xfe0 { id[(reg - 0xfe0) / 4] } else { 0 }
+    }
+}
+
+test "power key stays pressed until read" {
+    let p = Power { both: 1, enable: 1 }
+    assert p.press()
+    assert p.access(0x418, false, 0) == 1
+    let _ = p.access(0x41c, true, 1)
+    assert p.access(4, false, 0) == 1
+    assert p.access(4, false, 0) == 0
+    assert p.access(0x418, false, 0) == 1
+    let _ = p.access(0x400, true, 1)
+    assert !p.press()
+}

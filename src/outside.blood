@@ -1,0 +1,219 @@
+/// What the command line connects a machine to: files, a name server, ports.
+namespace mitosis.outside
+
+priv fn failure(text: str) -> mitosis.console.Failure { mitosis.console.Failure { text: text.clone() } }
+
+/// What a file is opened for.
+@derive(Copy, std.Eq)
+pub enum For {
+    Reading
+    /// What is there stays.
+    Writing
+    Both
+    /// It must not exist yet.
+    New
+    /// The same, to read and map as well.
+    NewBoth
+    /// Whatever it held is gone.
+    Over
+    Appending
+}
+
+pub fn open(path: str, what: For) -> i32 needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    let n = mitosis.host.Os.numbers()
+    let flags = match what {
+        .Reading => 0
+        .Writing => 1
+        .Both => 2
+        .New => 1 | n.create | n.exclusive
+        .NewBoth => 2 | n.create | n.exclusive
+        .Over => 1 | n.create | n.truncate
+        .Appending => 1 | n.create | n.append
+    }
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { _e => fail failure("bad path") }
+        let fd = mitosis.host.Libc.create(name, flags, 0o600)
+        if fd < 0 { fail failure("cannot open $path") }
+        fd
+    }
+}
+
+pub fn unlink(path: str) needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { _e => fail failure("bad path") }
+        let _ = mitosis.host.Libc.unlink(name)
+    }
+}
+
+/// How much of the drive a file takes, or 0 if there is none. What it shares with others counts.
+pub fn taken(path: str) -> u64 needs { mitosis.host.Host } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { _e => return 0 }
+        let info: [u64; 32] = [0; 32]
+        if mitosis.host.Libc.follow(name, mut info) != 0 { return 0 }
+        // st_blocks, which counts in 512 bytes everywhere.
+        let at: u64 = if mitosis.host.Os.numbers().child_signal == 20 { 13 } else { 8 }
+        info[at] * 512
+    }
+}
+
+/// Copies a file. Where the file system can, both share their blocks until one is written to.
+pub fn clone_file(from: str, to: str) needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    let fd = open(from, .Reading)?
+    defer { let _ = mitosis.host.Libc.close(fd) }
+    clone_open(fd, to)?
+}
+
+pub fn disk(fd: i32) -> mitosis.disk.Disk needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    let size = mitosis.host.Libc.seek(fd, 0, 2)
+    if size < 512 { fail failure("the disk is empty") }
+    mitosis.disk.Disk.new(fd, size.to_u64())
+}
+
+/// A copy of the disk that vanishes with this process.
+pub fn passing_disk(dir: str) -> mitosis.disk.Disk needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    let path = "$dir/disk.${mitosis.host.Libc.pid()}"
+    clone_file("$dir/disk", path)?
+    let fd = open(path, .Both)?
+    unlink(path)?
+    disk(fd)?
+}
+
+pub fn net(names_to: u32, doors: [mitosis.net.Door]) -> mitosis.net.Net
+    needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    let n = mitosis.net.Net.new(names_to)
+    for d in doors { if !n.open_door(d) { fail failure("port ${d.host} is taken") } }
+    n
+}
+
+pub fn parse_ip(text: str) -> Option<u32> {
+    let out: u32 = 0
+    let parts: u64 = 0
+    for p in text.split(".") {
+        let n = std.num.parse_u64(p) ?? 999
+        if n > 255 || parts == 4 { return .None }
+        out = (out << 8) | n.to_u32()
+        parts += 1
+    }
+    if parts == 4 { .Some(out) } else { .None }
+}
+
+/// This Mac's name server, or a public one if it has none with an IPv4 address.
+pub fn name_server() -> u32 needs { std.sys.Fs } {
+    let none: Vec<u8> = []
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read("/etc/resolv.conf") catch { _e => none })
+    for line in text.split("\n") {
+        if !line.starts_with("nameserver ") { continue }
+        if parse_ip(line[11..].trim()) is .Some(ip) { return ip }
+    }
+    0x0101_0101
+}
+
+/// "8080:80": port 8080 of this Mac reaches port 80 of the machine.
+pub fn door(text: str) -> Option<mitosis.net.Door> {
+    let at = text.find(":") catch { _e => return .None }
+    let host = std.num.parse_u64(text[..at]) ?? 0
+    let guest = std.num.parse_u64(text[at + 1..]) ?? 0
+    if host == 0 || host > 65535 || guest == 0 || guest > 65535 { return .None }
+    .Some(mitosis.net.Door { host: host.to_u16(), guest: guest.to_u16() })
+}
+
+/// Like `clone_file`, of an open file. It may have been deleted meanwhile.
+pub fn clone_open(from: i32, to: str) needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(to) catch { _e => fail failure("bad path") }
+        if !mitosis.host.Os.clone(from, name) { fail failure("cannot clone to $to") }
+    }
+}
+
+/// Makes a folder that only this user can open.
+pub fn folder(path: str) needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    if !new_folder(path)? { fail failure("cannot make $path") }
+}
+
+/// False for a name already in use.
+pub fn new_folder(path: str) -> bool needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { _e => fail failure("bad path") }
+        if mitosis.host.Libc.mkdir(name, 0o700) == 0 { return true }
+        if mitosis.host.Os.errno() == 17 { return false }
+        fail failure("cannot make $path")
+    }
+}
+
+pub fn enter(path: str) needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { _e => fail failure("bad path") }
+        if mitosis.host.Libc.chdir(name) != 0 { fail failure("there is no folder $path") }
+    }
+}
+
+/// False if `to` exists already.
+pub fn rename(from: str, to: str) -> bool needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    provide { std.mem.Arena } {
+        let a = std.ffi.CStr.from_str(from) catch { _e => fail failure("bad path") }
+        let b = std.ffi.CStr.from_str(to) catch { _e => fail failure("bad path") }
+        mitosis.host.Libc.rename(a, b) == 0
+    }
+}
+
+/// Writes a new file. Unlike `std.sys.Fs.write` it does not wait for the drive, which takes 10 ms.
+pub fn save(path: str, bytes: [u8]) needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    let fd = open(path, .New)?
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = mitosis.host.Libc.write(fd, bytes[at..])
+        if n <= 0 { break }
+        at += n.to_u64()
+    }
+    let _ = mitosis.host.Libc.close(fd)
+    if at < bytes.len() { fail failure("cannot write $path") }
+}
+
+/// Waits until the drive itself has a file, or a folder's list of names.
+pub fn flush(path: str) needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    let fd = open(path, .Reading)?
+    let good = mitosis.host.Os.flush(fd)
+    let _ = mitosis.host.Libc.close(fd)
+    if !good { fail failure("the drive did not take $path") }
+}
+
+/// Opens a file to read, by its name in an open folder.
+pub fn open_in(folder: i32, name: str) -> i32 needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(name) catch { _e => fail failure("bad path") }
+        let fd = mitosis.host.Libc.open_in(folder, path, 0, 0)
+        if fd < 0 { fail failure("cannot open $name of the snapshot") }
+        fd
+    }
+}
+
+pub fn read_all(fd: i32) -> Vec<u8> needs { mitosis.host.Host } {
+    let out = std.bytes.Bytes.new()
+    let buf: [u8; 65536] = [0; 65536]
+    while true {
+        let n = mitosis.host.Libc.read(fd, mut buf)
+        if n <= 0 { break }
+        out.push_bytes(buf[..n.to_u64()])
+    }
+    out.into_vec()
+}
+
+pub fn identity(path: str, follow: bool) -> Option<(u64, u64)> needs { mitosis.host.Host } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { _e => return .None }
+        let info: [u64; 32] = [0; 32]
+        let rc = if follow { mitosis.host.Libc.follow(name, mut info) } else { mitosis.host.Libc.inspect(name, mut info) }
+        if rc != 0 { return .None }
+        // Darwin stores mode and link count beside the device number.
+        .Some((if mitosis.host.Os.numbers().child_signal == 20 { info[0] & 0xffff_ffff } else { info[0] }, info[1]))
+    }
+}
+
+pub fn backup(from: str, to: str) -> bool needs { mitosis.host.Host } {
+    provide { std.mem.Arena } {
+        let a = std.ffi.CStr.from_str(from) catch { _e => return false }
+        let b = std.ffi.CStr.from_str(to) catch { _e => return false }
+        mitosis.host.Libc.link(a, b) == 0
+    }
+}

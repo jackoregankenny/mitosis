@@ -1,0 +1,287 @@
+/// Which memory the balloon gives back, and what it does with a guest that is wrong, or hostile.
+namespace mitosis.balloon_tests
+
+priv const SIZE: u64 = 1_048_576
+priv const BASE: u64 = 0x4000_0000
+/// How often `forget` was called, and for how many bytes. The queues are below, page numbers and figures above.
+priv const LOG: u64 = 65536
+priv const SAID: u64 = 69632
+/// The features that Linux takes: figures, relief, reports.
+priv const ALL: u64 = 0x26
+
+/// Stands in for the hypervisor. What is dropped reads as zeros, and only whole pages inside the memory may be.
+priv layer Recorder: mitosis.host.Cpu needs { mitosis.host.Libc } {
+    fn kind() -> u32 { 0 }
+    fn dirty(_c: mitosis.host.Vcpu, _size: u64) -> Vec<u64> fails { mitosis.host.Refused } { [] }
+    fn secondary(root: mitosis.host.Vcpu, _index: u64) -> mitosis.host.Vcpu fails { mitosis.host.Refused } { root }
+    fn destroy(_c: mitosis.host.Vcpu) {}
+    fn affinity(_c: mitosis.host.Vcpu, index: u64) -> u64 fails { mitosis.host.Refused } { index }
+    fn psci_reply(_c: mitosis.host.Vcpu, _value: u64) fails { mitosis.host.Refused } {}
+    fn offset(_c: mitosis.host.Vcpu) -> u64 fails { mitosis.host.Refused } { 0 }
+    fn create(_count: u64, _profile: mitosis.templates.Profile, windows: [mitosis.host.Window]) -> mitosis.host.Vcpu fails { mitosis.host.Refused } { fail mitosis.host.Refused { call: "create", code: windows.len().to_i32() } }
+    fn gic() -> (u64, u64) fails { mitosis.host.Refused } { (0, 0) }
+    fn start(_c: mitosis.host.Vcpu, _pc: u64, _argument: u64) fails { mitosis.host.Refused } {}
+    fn run(mut _c: mitosis.host.Vcpu) -> mitosis.host.Exit fails { mitosis.host.Refused } { .Off }
+    fn answer(mut _c: mitosis.host.Vcpu, _value: u64) fails { mitosis.host.Refused } {}
+    fn line(_c: mitosis.host.Vcpu, _spi: u32, _level: bool) fails { mitosis.host.Refused } {}
+    fn forget(w: mitosis.host.Window, fd: i32, offset: u64) fails { mitosis.host.Refused } {
+        if fd != -1 || w.guest != BASE + offset || offset % 16384 != 0 || w.size % 16384 != 0 || w.size == 0 || offset + w.size > SIZE {
+            fail mitosis.host.Refused { call: "forget", code: 1 }
+        }
+        let log: [u64; 2] = [0, 0]
+        let _ = mitosis.host.Libc.copy_out(mut log, w.host - offset + LOG, 16)
+        let zeros: Vec<u8> = Vec.filled(w.size, 0)
+        let _ = mitosis.host.Libc.copy_in(w.host, zeros, w.size)
+        let _ = mitosis.host.Libc.copy_words(w.host - offset + LOG, [log[0] + 1, log[1] + w.size], 16)
+    }
+    fn kick(_id: u64) {}
+    fn freeze(_c: mitosis.host.Vcpu) -> Vec<u8> fails { mitosis.host.Refused } { [] }
+    fn thaw(_c: mitosis.host.Vcpu, _state: [u8], _offset: u64) fails { mitosis.host.Refused } {}
+}
+
+priv fn put(r: mitosis.virtio.Ram, at: u64, value: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(r.host + at).write_at(0, value) }
+priv fn get(r: mitosis.virtio.Ram, at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(r.host + at).read_at(0) }
+
+/// What was dropped since the last time: calls, and bytes.
+priv fn dropped(r: mitosis.virtio.Ram) -> (u64, u64) needs { std.Unsafe } {
+    let seen = (get(r, LOG), get(r, LOG + 8))
+    put(r, LOG, 0)
+    put(r, LOG + 8, 0)
+    seen
+}
+
+priv fn roll(mut x: u64) -> u64 {
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x
+}
+
+/// Resets the device and sets up its queues of eight.
+priv fn start(mut b: mitosis.balloon.Balloon, r: mitosis.virtio.Ram, features: u64) needs { std.Unsafe } {
+    let _ = b.device.write(0x070, 0, r)
+    b.drop_all()
+    for (reg, value) in [(0x024u64, 0u64), (0x020, features), (0x024, 1), (0x020, 1), (0x070, 0xb), (0x070, 0xf)] { let _ = b.device.write(reg, value, r) }
+    for q in 0..4u64 {
+        let at = BASE + q * 16384
+        put(r, q * 16384 + 4096, 0)
+        for (reg, value) in [(0x030u64, q), (0x038, 8), (0x080, at), (0x090, at + 4096), (0x0a0, at + 8192), (0x044, 1)] { let _ = b.device.write(reg, value, r) }
+    }
+}
+
+/// Offers entry `slot` of queue `q`, which is `len` bytes at `at`.
+priv fn offer(b: mitosis.balloon.Balloon, r: mitosis.virtio.Ram, q: u64, slot: u64, at: u64, len: u64, write: bool) needs { std.Unsafe } {
+    let table = q * 16384
+    put(r, table + slot * 16, at)
+    put(r, table + slot * 16 + 8, len | (if write { 2u64 << 32 } else { 0 }))
+    let avail = std.ffi.MutPtr.from_raw<u16>(r.host + table + 4096)
+    let next = b.device.queues[q].taken
+    avail.write_at(2 + next.to_u64() % 8, slot.to_u16())
+    avail.write_at(1, std.u16.wrapping_add(next, 1))
+}
+
+/// Puts these pages of the guest into the balloon (queue 0), or takes them out (1).
+priv fn move_all(mut b: mitosis.balloon.Balloon, r: mitosis.virtio.Ram, q: u32, pages: [u64])
+    needs { mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.host.Refused } {
+    let list = std.ffi.MutPtr.from_raw<u32>(r.host + SAID)
+    for i in 0..pages.len() { list.write_at(i, (BASE / 4096 + pages[i]).to_u32()) }
+    offer(b, r, q.to_u64(), 0, BASE + SAID, pages.len() * 4, false)
+    b.work(q, r, -1)?
+}
+
+test "a balloon gives back whole pages of the host, neighbours at once" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, Recorder, std.Unsafe } {
+        let r = mitosis.virtio.Ram { host: mitosis.host.guest_memory(SIZE)?, base: BASE, size: SIZE }
+        let b = mitosis.balloon.Balloon.new(SIZE)
+        start(mut b, r, ALL)
+        put(r, 64 * 4096, 7)
+        // Three quarters of a page of the host stay, and go with the last quarter.
+        move_all(mut b, r, 0, [66, 64, 65])?
+        assert b.size == 3 && dropped(r) == (0, 0) && get(r, 64 * 4096) == 7
+        move_all(mut b, r, 0, [67])?
+        assert b.size == 4 && dropped(r) == (1, 16384) && get(r, 64 * 4096) == 0
+        // A page that is named twice counts once.
+        move_all(mut b, r, 0, [67, 67])?
+        assert b.size == 4 && dropped(r) == (0, 0)
+        // Linux names them from the top down. Two pages of the host side by side, and one apart.
+        move_all(mut b, r, 0, [87, 86, 85, 84, 75, 74, 73, 72, 71, 70, 69, 68])?
+        assert b.size == 16 && dropped(r) == (2, 49152)
+        // What was taken out and used comes back once it is all in there again.
+        move_all(mut b, r, 1, [65, 65, 100])?
+        assert b.size == 15
+        put(r, 65 * 4096, 9)
+        move_all(mut b, r, 0, [65])?
+        assert b.size == 16 && dropped(r) == (1, 16384) && get(r, 65 * 4096) == 0
+        assert b.device.live() && b.returned == 81920
+    }
+}
+
+test "what a guest reports as free goes back as far as it is whole pages" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, Recorder, std.Unsafe } {
+        let r = mitosis.virtio.Ram { host: mitosis.host.guest_memory(SIZE)?, base: BASE, size: SIZE }
+        let b = mitosis.balloon.Balloon.new(SIZE)
+        // Without figures the reports are in queue 2.
+        for (features, q) in [(ALL, 3u64), (0x20, 2)] {
+            start(mut b, r, features)
+            let _ = dropped(r)
+            put(r, 65 * 4096, 5)
+            put(r, 68 * 4096, 6)
+            for (from, len, calls, bytes) in [(65u64, 3u64, 0u64, 0u64), (65, 8, 1, 16384), (64, 16, 1, 65536), (64, 0, 0, 0)] {
+                offer(b, r, q, 0, BASE + from * 4096, len * 4096, true)
+                b.work(q.to_u32(), r, -1)?
+                assert b.device.live() && dropped(r) == (calls, bytes)
+                if from == 65 { assert get(r, 65 * 4096) == 5 && (get(r, 68 * 4096) == 0) == (len == 8) }
+            }
+        }
+    }
+}
+
+test "a copy has the same balloon, and a damaged one is refused" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, Recorder, std.Unsafe } {
+        let r = mitosis.virtio.Ram { host: mitosis.host.guest_memory(SIZE)?, base: BASE, size: SIZE }
+        let b = mitosis.balloon.Balloon.new(SIZE)
+        start(mut b, r, ALL)
+        b.want(9)
+        move_all(mut b, r, 0, [64, 65, 66, 200, 255])?
+        let out = std.bytes.Bytes.new()
+        b.freeze(mut out)
+        let state = out.view_of()
+        let c = mitosis.balloon.Balloon.new(SIZE)
+        let whole = std.bytes.Reader.new(state)
+        assert c.thaw(mut whole, r).is_some() && c.size == 5 && c.target == 9
+        let _ = dropped(r)
+        move_all(mut c, r, 0, [67, 64])?
+        assert c.size == 6 && dropped(r) == (1, 16384)
+        for n in 0..state.len() {
+            let short = std.bytes.Reader.new(state[0..n])
+            let d = mitosis.balloon.Balloon.new(SIZE)
+            assert d.thaw(mut short, r).is_none()
+        }
+    }
+}
+
+test "pages that are not there stop the balloon, not the host" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, Recorder, std.Unsafe } {
+        let r = mitosis.virtio.Ram { host: mitosis.host.guest_memory(SIZE)?, base: BASE, size: SIZE }
+        let b = mitosis.balloon.Balloon.new(SIZE)
+        for page in [0u64, BASE / 4096 - 1, (BASE + SIZE) / 4096, 0xffff_ffff] {
+            start(mut b, r, ALL)
+            put(r, SAID, page)
+            offer(b, r, 0, 0, BASE + SAID, 4, false)
+            b.work(0, r, -1)?
+            assert !b.device.live() && b.size == 0
+        }
+        // A length that is no list, too long a list, a list the device is to fill, and a report it is not.
+        for (q, len, write) in [(0u64, 3u64, false), (1, 8192, false), (0, 4, true), (3, 16384, false), (2, 8192, false), (2, 10, true)] {
+            start(mut b, r, ALL)
+            offer(b, r, q, 0, BASE + SAID, len, write)
+            b.work(q.to_u32(), r, -1)?
+            assert !b.device.live()
+        }
+    }
+}
+
+test "a hundred thousand damaged requests to the balloon" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, Recorder, std.Unsafe } {
+        let r = mitosis.virtio.Ram { host: mitosis.host.guest_memory(SIZE)?, base: BASE, size: SIZE }
+        let b = mitosis.balloon.Balloon.new(SIZE)
+        let x: u64 = 0xba11_0075
+        let served: u64 = 0
+        for _turn in 0..100_000u64 {
+            if !b.device.live() { start(mut b, r, ALL) }
+            let q = roll(mut x) % 4
+            let wild = roll(mut x) % 50 == 0
+            let n = roll(mut x) % 32
+            for i in 0..n / 2 + 1 {
+                let page = if roll(mut x) % 500 == 0 { roll(mut x) & 0xffff_ffff } else { BASE / 4096 + 18 + roll(mut x) % 238 }
+                put(r, SAID + i * 8, page | ((page ^ 1) << 32))
+            }
+            // Reports may be of any memory, even of the queue that they are in.
+            let at = if wild { roll(mut x) } else if q == 3 { BASE + roll(mut x) % SIZE } else { BASE + SAID }
+            let len = if wild { roll(mut x) & 0xffff_ffff } else if q == 3 { roll(mut x) % 70000 } else { n * 4 }
+            offer(b, r, q, roll(mut x) % 8, at, len, if wild { roll(mut x) % 2 == 0 } else { q == 3 })
+            b.work(q.to_u32(), r, -1)?
+            if roll(mut x) % 8 == 0 { b.ask(r) }
+            assert b.size <= SIZE / 4096 && b.told.free <= SIZE
+            if b.device.live() { served += 1 }
+        }
+        assert served > 50_000
+    }
+}
+
+test "reports cannot discard a live ring, even on a different device" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, Recorder, std.Unsafe } {
+        let r = mitosis.virtio.Ram { host: mitosis.host.guest_memory(SIZE)?, base: BASE, size: SIZE }
+        let b = mitosis.balloon.Balloon.new(SIZE)
+        start(mut b, r, ALL)
+        let at = BASE + 64 * 4096
+        b.rings.push(mitosis.virtio.Queue { ready: true, size: 8, desc: at, avail: at + 4096, used: at + 8192 })
+        for page in [BASE, at] {
+            offer(b, r, 3, 0, page, 16384, true)
+            b.work(3, r, -1)?
+            assert b.device.live() && dropped(r) == (0, 0)
+        }
+    }
+}
+
+test "the last hint command wins across a chain and a loop is rejected" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, Recorder, std.Unsafe } {
+        let r = mitosis.virtio.Ram { host: mitosis.host.guest_memory(SIZE)?, base: BASE, size: SIZE }
+        let b = mitosis.balloon.Balloon.new(SIZE)
+        b.offer(8)
+        start(mut b, r, 8)
+        b.set_command(2)
+        put(r, SAID, 2 << 32)
+        offer(b, r, 2, 0, BASE + SAID, 4, false)
+        put(r, 32776, 4 | (1 << 32) | (1 << 48))
+        put(r, 32784, BASE + SAID + 4)
+        put(r, 32792, 4)
+        b.work(2, r, -1)?
+        assert b.command == 2 && b.reply == .Some(2)
+        offer(b, r, 2, 0, BASE + SAID, 4, false)
+        put(r, 32776, 4 | (1 << 32) | (1 << 48))
+        put(r, 32792, 4 | (1 << 32))
+        b.work(2, r, -1)?
+        assert !b.device.live()
+    }
+}
+
+test "a long report yields before completion and resumes from a snapshot" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, Recorder, std.Unsafe } {
+        let r = mitosis.virtio.Ram { host: mitosis.host.guest_memory(SIZE)?, base: BASE, size: SIZE }
+        let b = mitosis.balloon.Balloon.new(SIZE)
+        start(mut b, r, ALL)
+        b.device.queues[3].size = 128
+        offer(b, r, 3, 0, BASE + 262144, 16384, true)
+        for i in 0..96u64 {
+            put(r, 49152 + i * 16, BASE + 262144)
+            put(r, 49160 + i * 16, 16384 | (if i == 95 { 2u64 << 32 } else { (3u64 << 32) | ((i + 1) << 48) }))
+        }
+        b.work(3, r, -1)?
+        assert b.device.pending == 4 && b.device.queues[3].given == 0
+        b.tags = 65535
+        b.figures[15] = 1234
+        let out = std.bytes.Bytes.new()
+        b.freeze(mut out)
+        let reader = std.bytes.Reader.new(out.view_of())
+        let copy = mitosis.balloon.Balloon.new(SIZE)
+        assert copy.thaw(mut reader, r).is_some() && copy.figures[15] == 1234
+        copy.work(3, r, -1)?
+        assert copy.device.pending == 0 && copy.device.queues[3].given == 1
+        assert dropped(r) == (96, 96 * 16384)
+    }
+}
+
+test "a writable hint cannot issue a command" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, Recorder, std.Unsafe } {
+        let r = mitosis.virtio.Ram { host: mitosis.host.guest_memory(SIZE)?, base: BASE, size: SIZE }
+        let b = mitosis.balloon.Balloon.new(SIZE)
+        b.offer(8)
+        start(mut b, r, 8)
+        b.set_command(2)
+        put(r, SAID, 2 << 32)
+        offer(b, r, 2, 0, BASE + SAID, 4, true)
+        b.work(2, r, -1)?
+        assert !b.device.live() && b.reply.is_none()
+    }
+}

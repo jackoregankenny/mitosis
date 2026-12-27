@@ -1,0 +1,462 @@
+/// macOS on Apple silicon: the Hypervisor framework, and the system calls that only Apple has.
+namespace mitosis.mac
+
+/// Opaque handles are `u64`.
+pub shareable extern service Hv {
+    fn capacity(@ptr mut limit: [u32]) -> i32 = "hv_vm_get_max_vcpu_count"
+    fn vm_create(config: u64) -> i32 = "hv_vm_create"
+    fn vm_map(host: u64, guest: u64, size: u64, flags: u64) -> i32 = "hv_vm_map"
+    fn vm_unmap(guest: u64, size: u64) -> i32 = "hv_vm_unmap"
+    fn gic_config() -> u64 = "hv_gic_config_create"
+    fn gic_set_dist(config: u64, base: u64) -> i32 = "hv_gic_config_set_distributor_base"
+    fn gic_set_redist(config: u64, base: u64) -> i32 = "hv_gic_config_set_redistributor_base"
+    fn gic_create(config: u64) -> i32 = "hv_gic_create"
+    fn gic_dist_size(@ptr mut size: [u64]) -> i32 = "hv_gic_get_distributor_size"
+    fn gic_redist_size(@ptr mut size: [u64]) -> i32 = "hv_gic_get_redistributor_region_size"
+    fn gic_set_spi(intid: u32, level: bool) -> i32 = "hv_gic_set_spi"
+    fn vcpu_create(@ptr mut vcpu: [u64], @ptr mut exit: [u64], config: u64) -> i32 = "hv_vcpu_create"
+    fn destroy(id: u64) -> i32 = "hv_vcpu_destroy"
+    fn vcpu_run(vcpu: u64) -> i32 = "hv_vcpu_run"
+    fn vcpus_exit(@ptr vcpus: [u64], count: u32) -> i32 = "hv_vcpus_exit"
+    fn get_reg(vcpu: u64, reg: u32, @ptr mut value: [u64]) -> i32 = "hv_vcpu_get_reg"
+    fn set_reg(vcpu: u64, reg: u32, value: u64) -> i32 = "hv_vcpu_set_reg"
+    fn get_sys_reg(vcpu: u64, reg: u16, @ptr mut value: [u64]) -> i32 = "hv_vcpu_get_sys_reg"
+    fn set_sys_reg(vcpu: u64, reg: u16, value: u64) -> i32 = "hv_vcpu_set_sys_reg"
+    fn get_vector(vcpu: u64, reg: u32, mut value: Vector) -> i32 = "hv_vcpu_get_simd_fp_reg"
+    fn set_vector(vcpu: u64, reg: u32, move value: Vector) -> i32 = "hv_vcpu_set_simd_fp_reg"
+    fn get_icc(vcpu: u64, reg: u16, @ptr mut value: [u64]) -> i32 = "hv_gic_get_icc_reg"
+    fn set_icc(vcpu: u64, reg: u16, value: u64) -> i32 = "hv_gic_set_icc_reg"
+    fn get_clock_offset(vcpu: u64, @ptr mut value: [u64]) -> i32 = "hv_vcpu_get_vtimer_offset"
+    fn set_clock_offset(vcpu: u64, value: u64) -> i32 = "hv_vcpu_set_vtimer_offset"
+    fn release(state: u64) = "os_release"
+    fn gic_state() -> u64 = "hv_gic_state_create"
+    fn gic_state_size(state: u64, @ptr mut size: [u64]) -> i32 = "hv_gic_state_get_size"
+    fn gic_state_data(state: u64, @ptr mut data: [u8]) -> i32 = "hv_gic_state_get_data"
+    fn gic_set_state(data: [u8]) -> i32 = "hv_gic_set_state"
+}
+
+pub shareable extern service Darwin {
+    fn swap_paths(a: std.ffi.CStr, b: std.ffi.CStr, flags: u32) -> i32 = "renamex_np"
+    fn error_at() -> u64 = "__error"
+    fn ticks() -> u64 = "mach_absolute_time"
+    fn random(mut buf: [u8]) = "arc4random_buf"
+    fn clone_open(from: i32, folder: i32, to: std.ffi.CStr, flags: u32) -> i32 = "fclonefileat"
+    fn usage(pid: i32, version: i32, @ptr mut out: [u64]) -> i32 = "proc_pid_rusage"
+    fn task() -> u32 = "task_self_trap"
+    fn task_info(task: u32, flavor: u32, @ptr mut out: [u64], @ptr mut count: [u32]) -> i32 = "task_info"
+    fn pages(task: u32, at: u64, size: u64, @ptr mut found: [i32], @ptr mut count: [u64]) -> i32 = "mach_vm_page_range_query"
+    fn protect(at: u64, len: u64, how: i32) -> i32 = "mprotect"
+    fn kqueue() -> i32 = "kqueue"
+    fn kevent(kq: i32, @ptr changes: [u64], count: i32, @ptr mut events: [u64], room: i32, @ptr timeout: [u64]) -> i32 = "kevent"
+}
+
+/// Alone in a struct, a vector crosses to C in the same register it would by itself.
+@repr(C) @derive(Copy)
+pub struct Vector { pub q: simd<u8, 16> }
+
+priv const REG_PC: u32 = 31
+priv const REG_CPSR: u32 = 34
+priv const SYS_MPIDR: u16 = 0xc005
+priv const SYS_PFR1: u16 = 0xc021
+priv const PAGE: u64 = 16384
+
+/// Registers of the guest kernel. Identification registers are left out: the host sets them.
+/// Hardware breakpoints are left out too, so a guest debugger must set them again in a copy.
+priv const SYSTEM: [u16; 41] = [
+    0x8010, 0x8012, 0xc080, 0xc082, 0xc100, 0xc101, 0xc102
+    0xc108, 0xc109, 0xc10a, 0xc10b, 0xc110, 0xc111, 0xc112, 0xc113, 0xc118, 0xc119
+    0xc200, 0xc201, 0xc208, 0xc288, 0xc289, 0xc290, 0xc300, 0xc3a0
+    0xc510, 0xc518, 0xc600, 0xc681, 0xc684, 0xc687, 0xc708
+    0xd000, 0xde82, 0xde83, 0xde87, 0xe208, 0xdf12, 0xdf11, 0xdf1a, 0xdf19
+]
+
+/// The CPU's side of the interrupt controller. SRE and the enables come first, because the rest depend on them.
+priv const INTERRUPT: [u16; 9] = [0xc665, 0xc664, 0xc230, 0xc643, 0xc663, 0xc644, 0xc648, 0xc666, 0xc667]
+
+priv const GENERAL: u32 = 35
+
+priv fn ok(code: i32, call: str) fails { mitosis.host.Refused } { mitosis.host.ok(code, call)? }
+
+priv fn get(c: mitosis.host.Vcpu, reg: u32) -> u64 needs { Hv } fails { mitosis.host.Refused } {
+    let v: [u64; 1] = [0]
+    ok(Hv.get_reg(c.id, reg, mut v), "hv_vcpu_get_reg")?
+    v[0]
+}
+
+priv fn set(c: mitosis.host.Vcpu, reg: u32, value: u64) needs { Hv } fails { mitosis.host.Refused } {
+    ok(Hv.set_reg(c.id, reg, value), "hv_vcpu_set_reg")?
+}
+
+priv fn skip(c: mitosis.host.Vcpu) needs { Hv } fails { mitosis.host.Refused } { set(c, REG_PC, std.u64.wrapping_add(get(c, REG_PC)?, 4))? }
+
+/// Power control: the guest asks for it with a hypervisor call.
+priv fn psci(c: mitosis.host.Vcpu) -> Option<mitosis.host.Exit> needs { Hv } fails { mitosis.host.Refused } {
+    let unsupported = std.u64.MAX
+    let call = get(c, 0)? & 0xffff_ffff
+    let answer: u64 = match call {
+        0x8400_0000 => 0x1_0001
+        0x8400_0002 => return .Some(.Park)
+        0x8400_0003 | 0xc400_0003 => {
+            let index = get(c, 1)?
+            let pc = get(c, 2)?
+            let context = get(c, 3)?
+            set(c, 0, 0)?
+            return .Some(.On { index, pc, context })
+        }
+        0x8400_0004 | 0xc400_0004 => return .Some(.Affinity { index: get(c, 1)? })
+        0x8400_0006 => 2
+        0x8400_0008 => return .Some(.Off)
+        0x8400_0009 => return .Some(.Reset)
+        0x8400_000a => {
+            let asked = get(c, 1)? & 0xffff_ffff
+            if asked == 0x8400_0003 || asked == 0x8400_0004 || asked == 0xc400_0004 || asked == 0x8400_0002 || asked == 0xc400_0003 || asked == 0x8400_0000 || asked == 0x8400_0008 || asked == 0x8400_0009 { 0 } else { unsupported }
+        }
+        _ => unsupported
+    }
+    set(c, 0, answer)?
+    .None
+}
+
+pub layer HvCpu: mitosis.host.Cpu needs { Hv, Darwin, mitosis.host.Libc } {
+    fn dirty(c: mitosis.host.Vcpu, size: u64) -> Vec<u64> fails { mitosis.host.Refused } { let _ = c; let _ = size; [] }
+    fn kind() -> u32 { 0x3146_5648 }
+
+    fn create(count: u64, profile: mitosis.templates.Profile, windows: [mitosis.host.Window]) -> mitosis.host.Vcpu fails { mitosis.host.Refused } {
+        if profile.regs.len() + profile.features.len() + profile.caps.len() != 0 {
+            fail mitosis.host.Refused { call: "Hypervisor.framework cannot apply KVM CPU templates", code: -1 }
+        }
+        if count > 1 {
+            let limit: [u32; 1] = [0]
+            ok(Hv.capacity(mut limit),"hv_vm_get_max_vcpu_count")?
+            if count > limit[0].to_u64() { fail mitosis.host.Refused { call: "host supports at most ${limit[0]} CPUs", code: -1 } }
+        }
+        ok(Hv.vm_create(0), "hv_vm_create")?
+        for w in windows { ok(Hv.vm_map(w.host, w.guest, w.size, if w.execute { 7 } else { 3 }), "hv_vm_map")? }
+        let config = Hv.gic_config()
+        ok(Hv.gic_set_dist(config, mitosis.host.GICD), "hv_gic_config_set_distributor_base")?
+        ok(Hv.gic_set_redist(config, mitosis.host.GICR), "hv_gic_config_set_redistributor_base")?
+        ok(Hv.gic_create(config), "hv_gic_create")?
+        new_cpu(0)?
+    }
+    fn secondary(root: mitosis.host.Vcpu, index: u64) -> mitosis.host.Vcpu fails { mitosis.host.Refused } {
+        let _ = root
+        new_cpu(index)?
+    }
+    fn destroy(c: mitosis.host.Vcpu) { let _ = Hv.destroy(c.id) }
+    fn affinity(root: mitosis.host.Vcpu, index: u64) -> u64 fails { mitosis.host.Refused } { let _ = root; index }
+    fn gic() -> (u64, u64) fails { mitosis.host.Refused } {
+        let gicd: [u64; 1] = [0]
+        let gicr: [u64; 1] = [0]
+        ok(Hv.gic_dist_size(mut gicd), "hv_gic_get_distributor_size")?
+        ok(Hv.gic_redist_size(mut gicr), "hv_gic_get_redistributor_region_size")?
+        (gicd[0], gicr[0])
+    }
+
+    fn start(c: mitosis.host.Vcpu, pc: u64, argument: u64) fails { mitosis.host.Refused } {
+        if c.cpu != 0 || c.bias != 0 {
+            ok(Hv.set_clock_offset(c.id,c.bias),"start secondary clock")?
+        }
+        if c.cpu != 0 || get(c,REG_PC)? != 0 {
+            ok(Hv.set_sys_reg(c.id, 0xc080, 0x30d0_0800), "reset SCTLR_EL1")?
+        }
+        set(c, 0, argument)?
+        set(c, REG_PC, pc)?
+        set(c, REG_CPSR, 0x3c5)?
+    }
+
+    fn run(mut c: mitosis.host.Vcpu) -> mitosis.host.Exit fails { mitosis.host.Refused } {
+        loop {
+            ok(Hv.vcpu_run(c.id), "hv_vcpu_run")?
+            // hv_vcpu_exit_t: the reason, the syndrome, a virtual address and a physical one.
+            let exit: [u64; 4] = [0; 4]
+            let _ = mitosis.host.Libc.copy_out(mut exit, c.run, 32)
+            let reason = exit[0] & 0xffff_ffff
+            if reason == 0 { return .Kicked }
+            if reason != 1 { continue }
+            let syndrome = exit[1]
+            let address = exit[3]
+            match (syndrome >> 26) & 0x3f {
+                0x01 => skip(c)?
+                0x16 => if psci(c)? is .Some(stop) { return stop }
+                0x17 => {
+                    if psci(c)? is .Some(stop) { return stop }
+                    skip(c)?
+                }
+                // A register we do not model: reads give zero, writes are dropped.
+                0x18 => {
+                    let rt = ((syndrome >> 5) & 31).to_u32()
+                    if syndrome & 1 == 1 && rt != 31 { set(c, rt, 0)? }
+                    skip(c)?
+                }
+                0x24 if (syndrome >> 24) & 1 == 1 => {
+                    let rt = ((syndrome >> 16) & 31).to_u32()
+                    let width: u64 = 1 << ((syndrome >> 22) & 3)
+                    if (syndrome >> 6) & 1 == 1 {
+                        let value = if rt == 31 { 0 } else { get(c, rt)? }
+                        skip(c)?
+                        return .Write { address, width, value: if width == 8 { value } else { value & ((1 << (width * 8)) - 1) } }
+                    }
+                    c.target = rt
+                    return .Read { address, width }
+                }
+                other => return .Strange { what: "exception class $other", syndrome, pc: get(c, REG_PC)?, address }
+            }
+        }
+    }
+
+    fn psci_reply(c: mitosis.host.Vcpu, value: u64) fails { mitosis.host.Refused } { set(c,0,value)? }
+
+    fn answer(mut c: mitosis.host.Vcpu, value: u64) fails { mitosis.host.Refused } {
+        if c.target != 31 { set(c, c.target, value)? }
+        skip(c)?
+    }
+
+    fn line(c: mitosis.host.Vcpu, spi: u32, level: bool) fails { mitosis.host.Refused } {
+        let _ = c
+        ok(Hv.gic_set_spi(32 + spi, level), "hv_gic_set_spi")?
+    }
+
+    fn kick(id: u64) { let _ = Hv.vcpus_exit([id], 1) }
+
+    /// No advice to macOS gives back memory that a guest has mapped. A new mapping does, once the guest has let go of the old.
+    fn forget(w: mitosis.host.Window, fd: i32, offset: u64) fails { mitosis.host.Refused } {
+        ok(Hv.vm_unmap(w.guest, w.size), "hv_vm_unmap")?
+        let _ = (fd, offset)
+        if mitosis.host.Libc.mmap(w.host, w.size, 3, 0x1012, -1, 0) != w.host { fail mitosis.host.Refused { call: "mmap", code: -1 } }
+        ok(Hv.vm_map(w.host, w.guest, w.size, if w.execute { 7 } else { 3 }), "hv_vm_map")?
+    }
+
+    fn freeze(c: mitosis.host.Vcpu) -> Vec<u8> fails { mitosis.host.Refused } {
+        let out = std.bytes.Bytes.new()
+        let v: [u64; 1] = [0]
+        ok(Hv.get_clock_offset(c.id, mut v), "read clock")?
+        out.push_u64_le(std.u64.wrapping_sub(Darwin.ticks(), v[0]))
+        for reg in 0..GENERAL { out.push_u64_le(get(c, reg)?) }
+        for reg in SYSTEM {
+            ok(Hv.get_sys_reg(c.id, reg, mut v), "read system register $reg")?
+            out.push_u64_le(v[0])
+        }
+        for reg in INTERRUPT {
+            ok(Hv.get_icc(c.id, reg, mut v), "read interrupt register $reg")?
+            out.push_u64_le(v[0])
+        }
+        for reg in 0..32u32 {
+            let v = Vector { q: std.simd.u8x16.splat(0) }
+            ok(Hv.get_vector(c.id, reg, mut v), "read vector $reg")?
+            out.push_bytes(std.simd.u8x16.to_array(v.q))
+        }
+        if c.cpu != 0 { return out.into_vec() }
+        let gic = Hv.gic_state()
+        if gic == 0 { fail mitosis.host.Refused { call: "hv_gic_state_create", code: -1 } }
+        defer { Hv.release(gic) }
+        ok(Hv.gic_state_size(gic, mut v), "hv_gic_state_get_size")?
+        let blob: Vec<u8> = Vec.filled(v[0], 0)
+        ok(Hv.gic_state_data(gic, mut blob), "hv_gic_state_get_data")?
+        out.push_bytes(blob)
+        out.into_vec()
+    }
+
+    fn offset(c: mitosis.host.Vcpu) -> u64 fails { mitosis.host.Refused } {
+        let v: [u64; 1] = [0]
+        ok(Hv.get_clock_offset(c.id,mut v),"read clock offset")?
+        v[0]
+    }
+
+    fn thaw(c: mitosis.host.Vcpu, state: [u8], offset: u64) fails { mitosis.host.Refused } {
+        let head = 8 * (1 + GENERAL.to_u64() + SYSTEM.len() + INTERRUPT.len())
+        if state.len() < head + 512 || (c.cpu == 0 && state.len() == head + 512) { fail mitosis.host.Refused { call: "reading the frozen processor", code: -1 } }
+        let words: Vec<u64> = []
+        let r = std.bytes.Reader.new(state)
+        for _i in 0..head / 8 { words.push(r.u64_le() ?? 0) }
+        let general = 1
+        let system = general + GENERAL.to_u64()
+        let interrupt = system + SYSTEM.len()
+        if c.cpu == 0 { ok(Hv.gic_set_state(state[head + 512..]), "hv_gic_set_state")? }
+        for i in 0..INTERRUPT.len() { ok(Hv.set_icc(c.id, INTERRUPT[i], words[interrupt + i]), "set interrupt register ${INTERRUPT[i]}")? }
+        ok(Hv.set_clock_offset(c.id, if c.cpu == 0 { std.u64.wrapping_sub(Darwin.ticks(), words[0]) } else { offset }), "set clock")?
+        for i in 0..SYSTEM.len() { ok(Hv.set_sys_reg(c.id, SYSTEM[i], words[system + i]), "set system register ${SYSTEM[i]}")? }
+        for reg in 0..GENERAL { set(c, reg, words[general + reg.to_u64()])? }
+        for reg in 0..32u32 {
+            let v = Vector { q: std.simd.u8x16.load(state, head + reg.to_u64() * 16) }
+            ok(Hv.set_vector(c.id, reg, v), "set vector $reg")?
+        }
+    }
+}
+
+// EVFILT_READ, EVFILT_WRITE and EVFILT_TIMER are -1, -2 and -7 in 16 bits.
+priv const READ: u64 = 0xffff
+priv const WRITE: u64 = 0xfffe
+priv const TIMER: u64 = 0xfff9
+
+priv fn change(kq: i32, id: u64, filter: u64, flags: u64, data: u64, name: u64) -> bool needs { Darwin } {
+    let none: [u64; 4] = [0; 4]
+    Darwin.kevent(kq, [id, filter | (flags << 16), data, name], 1, mut none, 0, [0, 0]) == 0
+}
+
+/// Whether macOS has compressed any of this process's memory.
+priv fn compressed() -> bool needs { Darwin } {
+    // struct task_vm_info: its sixteenth 64-bit word counts these bytes.
+    let info: [u64; 64] = [0; 64]
+    let count: [u32; 1] = [128]
+    Darwin.task_info(Darwin.task(), 22, mut info, mut count) != 0 || info[15] != 0
+}
+
+/// `original` is another mapping of the file under `mem`, to compare with, or 0.
+priv fn find_changes(mem: u64, size: u64, original: u64) -> Vec<mitosis.host.Range> needs { Darwin, mitosis.host.Libc } fails { mitosis.host.Refused } {
+    let out: Vec<mitosis.host.Range> = []
+    let at: u64 = 0
+    while at < size {
+        let part = std.num.min(8192 * PAGE, size - at)
+        let found: Vec<i32> = Vec.filled(part / PAGE, 0)
+        let count: [u64; 1] = [part / PAGE]
+        ok(Darwin.pages(Darwin.task(), mem + at, part, mut found, mut count), "mach_vm_page_range_query")?
+        if count[0] != part / PAGE { fail mitosis.host.Refused { call: "mach_vm_page_range_query", code: -1 } }
+        for i in 0..count[0] {
+            let p = at + i * PAGE
+            // 0x80 marks a page that still belongs to the file.
+            let changed = (found[i] != 0 && found[i] & 0x80 == 0) || (original != 0 && mitosis.host.Libc.compare(mem + p, original + p, PAGE) != 0)
+            if !changed { continue }
+            let n = out.len()
+            if n > 0 && out[n - 1].at + out[n - 1].len == p { out[n - 1].len += PAGE } else { out.push(mitosis.host.Range { at: p, len: PAGE }) }
+        }
+        at += part
+    }
+    out
+}
+
+priv fn mapped(size: u64, fd: i32, shared: bool, writable: bool) -> u64 needs { mitosis.host.Libc } fails { mitosis.host.Refused } {
+    let flags = (if shared { 1 } else { 2 }) | (if fd < 0 { 0x1000 } else { 0 })
+    let at = mitosis.host.Libc.mmap(0, size, if writable { 3 } else { 1 }, flags, fd, 0)
+    if at == std.u64.MAX { fail mitosis.host.Refused { call: "mmap", code: -1 } }
+    at
+}
+
+pub layer MacOs: mitosis.host.Os needs { Darwin, mitosis.host.Libc } {
+    fn numbers() -> mitosis.host.Numbers {
+        mitosis.host.Numbers {
+            internet: [16, 2], file: [106, 1], nonblock: 4, sol_socket: 0xffff, reuse: 4, send_room: 0x1001, receive_room: 0x1002
+            send_time: 0x1005, receive_time: 0x1006, outcome: 0x1007, no_pipe: 0x1022, blocked: 35, refused: 61, in_progress: 36, child_signal: 20, mode_word: 0, nofollow_nonblock: 260
+            create: 0x200, exclusive: 0x800, truncate: 0x400, append: 8
+        }
+    }
+    fn errno() -> i32 {
+        let code: [i32; 1] = [0]
+        let _ = mitosis.host.Libc.copy_error(mut code, Darwin.error_at(), 4)
+        code[0]
+    }
+    /// The host clock runs at 24 MHz.
+    fn hole(fd: i32, start: u64, length: u64) fails { mitosis.host.Refused } {
+        let args: [u64; 3] = [0,start,length]
+        ok(mitosis.host.Libc.fcntl_words(fd,99,mut args),"F_PUNCHHOLE")?
+    }
+    fn page_size() -> u64 { PAGE }
+    fn micros() -> u64 { Darwin.ticks() / 24 }
+    fn random(mut buf: [u8]) { Darwin.random(mut buf) }
+    fn special_ram(size: u64, huge: bool, socket: i32) -> u64 fails { mitosis.host.Refused } { fail mitosis.host.Refused { call: "Uffd and 2M huge pages require Linux", code: -1 } }
+    fn map(size: u64, fd: i32, shared: bool, writable: bool) -> u64 fails { mitosis.host.Refused } { mapped(size, fd, shared, writable)? }
+    /// APFS shares the blocks of both until one is written to. -2 is the current folder.
+    fn clone(from: i32, to: std.ffi.CStr) -> bool {
+        if Darwin.clone_open(from, -2, to, 0) != 0 { return false }
+        // APFS preserves the source mode. Copies belong to the machine owner alone.
+        let fd = mitosis.host.Libc.create(to, 0x100, 0)
+        let done = fd >= 0 && mitosis.host.Libc.chmod(fd, 0o600) == 0
+        if fd >= 0 { let _ = mitosis.host.Libc.close(fd) }
+        if !done { let _ = mitosis.host.Libc.unlink(to) }
+        done
+    }
+    /// F_FULLFSYNC. After an fsync the data may still be in the drive's own memory.
+    fn flush(fd: i32) -> bool { mitosis.host.Libc.fcntl(fd, 51, 0) == 0 }
+    /// The kernel has replaced exactly the pages that were written to, and tells which. Of pages that it has set aside for
+    /// lack of memory it might say less, so when there are any, everything is compared.
+    fn changed(mem: u64, size: u64, base: i32, verify: bool) -> Vec<mitosis.host.Range> fails { mitosis.host.Refused } {
+        if !verify && !compressed() {
+            let found = find_changes(mem, size, 0)?
+            // Some may have been set aside while we looked.
+            if !compressed() { return found }
+        }
+        let original = mapped(size, base, true, false)?
+        let found = try find_changes(mem, size, original)
+        let _ = mitosis.host.Libc.unmap(original, size)
+        found?
+    }
+    fn exchange(a: std.ffi.CStr, b: std.ffi.CStr) -> bool { Darwin.swap_paths(a, b, 2) == 0 }
+    fn claim(fd: i32) -> bool {
+        // struct flock: start, length, and then process, kind and origin in one word. 3 is F_WRLCK.
+        let lock: [u64; 3] = [0, 0, 3 << 32]
+        mitosis.host.Libc.fcntl_words(fd, 8, mut lock) == 0
+    }
+    fn process_handle(pid: i32) -> i32 { -1 }
+    fn stop_handle(fd: i32) -> bool { false }
+    fn claimant(fd: i32) -> i32 {
+        let lock: [u64; 3] = [0, 0, 3 << 32]
+        if mitosis.host.Libc.fcntl_words(fd, 7, mut lock) != 0 { return -1 }
+        // F_UNLCK: nothing would have kept us from it.
+        if (lock[2] >> 32) & 0xffff == 2 { 0 } else { (lock[2] & 0x7fff_ffff).to_i32() }
+    }
+    fn own(mem: u64, size: u64) -> Vec<mitosis.host.Range> fails { mitosis.host.Refused } { find_changes(mem, size, 0)? }
+    fn unsee(mem: u64, size: u64) { if Darwin.protect(mem, size, 0) == 0 { let _ = Darwin.protect(mem, size, 3) } }
+    fn worked(pid: i32) -> u64 {
+        // User and system time come right after the uuid, in ticks.
+        let usage: [u64; 16] = [0; 16]
+        if Darwin.usage(pid, 0, mut usage) == 0 { (usage[2] + usage[3]) / 24 } else { 0 }
+    }
+    fn footprint(pid: i32) -> u64 {
+        // struct rusage_info_v0: a 16-byte uuid, then 64-bit counters. The eighth is the physical footprint.
+        let usage: [u64; 16] = [0; 16]
+        if Darwin.usage(pid, 0, mut usage) == 0 { usage[9] } else { 0 }
+    }
+    fn owner(fd: i32) -> i32 {
+        let pid: [i32; 1] = [0]
+        let size: [u32; 1] = [4]
+        if mitosis.host.Libc.get_option(fd, 0, 2, mut pid, mut size) == 0 { pid[0] } else { 0 }
+    }
+    fn tap(name: str) -> i32 { let _ = name
+        -1 }
+    fn restrict_calls() -> bool { true }
+    fn queue() -> i32 { Darwin.kqueue() }
+    fn watch(queue: i32, fd: i32, name: u64, both: bool) -> bool {
+        change(queue, fd.to_u64(), READ, 0x21, 0, name) && (!both || change(queue, fd.to_u64(), WRITE, 0x21, 0, name))
+    }
+    fn alarm(queue: i32, ms: u64) -> bool { change(queue, 0, TIMER, 0x11, ms, 0) }
+    fn events(queue: i32) -> Vec<mitosis.host.Event> {
+        let raw: [u64; 256] = [0; 256]
+        let out: Vec<mitosis.host.Event> = []
+        let n = Darwin.kevent(queue, [0], 0, mut raw, 64, [0, 0])
+        let i: u64 = 0
+        while i.to_i64() < n.to_i64() {
+            let what: mitosis.host.What = match raw[i * 4 + 1] & 0xffff {
+                0xffff => .Read
+                0xfff9 => .Timer
+                _ => .Write
+            }
+            out.push(mitosis.host.Event { name: raw[i * 4 + 3], what })
+            i += 1
+        }
+        out
+    }
+}
+
+priv fn new_cpu(index: u64) -> mitosis.host.Vcpu needs { Hv } fails { mitosis.host.Refused } {
+        let vcpu: [u64; 1] = [0]
+        let exit: [u64; 1] = [0]
+        ok(Hv.vcpu_create(mut vcpu, mut exit, 0), "hv_vcpu_create")?
+        ok(Hv.set_sys_reg(vcpu[0], SYS_MPIDR, 0x8000_0000 | index), "set MPIDR")?
+        // Matrix registers are large, and no frozen machine carries them, so the guest is told there are none.
+        let features: [u64; 1] = [0]
+        ok(Hv.get_sys_reg(vcpu[0], SYS_PFR1, mut features), "read ID_AA64PFR1")?
+        ok(Hv.set_sys_reg(vcpu[0], SYS_PFR1, features[0] & ~(0xf << 24)), "set ID_AA64PFR1")?
+        mitosis.host.Vcpu { id: vcpu[0], run: exit[0], vm: 0, cpu: index.to_i32(), gic: 0, target: 31 }
+    }
+
+
+test "CPU pipes reject truncated frames and failed writes" {
+    provide { mitosis.host.Libc, Darwin, MacOs } {
+        let fds: [i32; 2] = [0,0]
+        assert mitosis.host.Libc.pipe(mut fds) == 0
+        assert mitosis.host.Libc.write(fds[1],b"short") == 5
+        let _ = mitosis.host.Libc.close(fds[1])
+        assert !(try mitosis.machine.receive(fds[0])).is_ok()
+        let _ = mitosis.host.Libc.close(fds[0])
+        assert !(try mitosis.machine.send(-1,[1,2,3,4])).is_ok()
+    }
+}

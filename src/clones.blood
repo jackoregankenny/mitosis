@@ -1,0 +1,155 @@
+/// Many copies of one frozen machine, all alive at once.
+namespace mitosis.clones
+
+/// One pipe write: small enough that copies cannot interleave.
+priv const REPORT: u64 = 256
+/// Seconds that a copy may take to answer.
+priv const LONGEST: u32 = 600
+priv const REPLY: u64 = 224
+
+pub struct Clone {
+    pub number: u64
+    /// Microseconds since the command began.
+    pub answered: u64
+    /// Microseconds this copy took by itself, from its first system call to its answer.
+    pub alone: u64
+    /// Memory that belongs to this copy only, in bytes.
+    pub memory: u64
+    pub reply: str
+    pub ok: bool
+}
+
+/// The guest echoes the command, answers, and prints its prompt again. This keeps the answer.
+priv fn answer(seen: str, prompt: str) -> str {
+    let text = seen.replace("\x1b[6n", "").replace("\r", "")
+    let from = (text.find("\n") catch { _e => 0 }) + 1
+    let to = if text.ends_with(prompt) { text.len() - prompt.len() } else { text.len() }
+    if from >= to { "" } else { text[from..to].trim() }
+}
+
+/// What every copy is made from.
+pub struct Source {
+    pub frozen: mitosis.machine.Frozen
+    pub memory: i32
+    /// Where the snapshot lives.
+    pub dir: str
+    pub names_to: u32
+    /// Copy number n gets the host port `door.host` + n.
+    pub doors: Vec<mitosis.net.Door>
+}
+
+/// Builds copy `n`, with a disk and a network of its own if the frozen machine had them.
+pub fn wake(s: Source, n: u64) -> mitosis.machine.Machine
+    needs { std.tasks.Tasks, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.console.Failure } {
+    let with = mitosis.machine.Fittings {}
+    if s.frozen.has_disk { with.disks.push(mitosis.outside.passing_disk(s.dir)?) }
+    if s.frozen.has_net {
+        let doors: Vec<mitosis.net.Door> = []
+        for d in s.doors {
+            if d.host.to_u64() + n > 65535 { fail mitosis.console.Failure { text: "there is no port ${d.host.to_u64() + n}" } }
+            doors.push(mitosis.net.Door { host: (d.host.to_u64() + n).to_u16(), guest: d.guest })
+        }
+        with.nets.push(mitosis.outside.net(s.names_to, doors)?)
+    }
+    try { mitosis.machine.Machine.thaw(s.frozen, s.memory, move with)? } catch { e => fail mitosis.console.refused(e) }
+}
+
+priv fn live(mut m: mitosis.machine.Machine, prompt: str, command: str, mut seen: std.bytes.Bytes)
+    needs { std.tasks.Tasks, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.console.Failure } {
+    m.type_in(std.bytes.of_str("$command\n"))
+    mitosis.console.run_until(mut m, prompt, mut seen)?
+}
+
+/// The whole life of one copy, in its own process.
+priv fn child(n: u64, begun: u64, s: Source, prompt: str, command: str, tell: i32, hold: i32, keep: bool)
+    needs { std.tasks.Tasks, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } {
+    let _ = mitosis.host.Libc.alarm(LONGEST)
+    let own = mitosis.host.Os.micros()
+    let seen = std.bytes.Bytes.new()
+    let ok = true
+    let text = ""
+    let made = try wake(s, n)
+    match move made {
+        .Err(e) => {
+            ok = false
+            text = e.text
+        }
+        .Ok(m) => {
+            text = try {
+                live(mut m, prompt, command, mut seen)?
+                answer(std.text.from_utf8_lossy(seen.view_of()), prompt)
+            } catch { mitosis.console.Failure { text } => { ok = false; text } }
+            report(n, begun, own, ok, text, tell)
+            let _ = mitosis.host.Libc.alarm(0)
+            // Other processes can only see this copy's work if it goes on running.
+            if ok && keep { let _ = try mitosis.console.run(mut m, mitosis.console.Want { stop: hold }, mut seen) }
+            rest(hold)
+            return
+        }
+    }
+    report(n, begun, own, ok, text, tell)
+    rest(hold)
+}
+
+/// Stays alive until every copy has answered.
+priv fn rest(hold: i32) needs { mitosis.host.Host } {
+    let word: [u8; 1] = [0]
+    let _ = mitosis.host.Libc.read(hold, mut word)
+}
+
+priv fn report(n: u64, begun: u64, own: u64, ok: bool, text: str, tell: i32) needs { mitosis.host.Host } {
+    let done = mitosis.host.Os.micros()
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(n.to_u32())
+    out.push_u32_le(if ok { 1 } else { 0 })
+    out.push_u64_le((done - begun))
+    out.push_u64_le((done - own))
+    out.push_u64_le(mitosis.host.Os.footprint(mitosis.host.Libc.pid()))
+    let bytes = std.bytes.of_str(text)
+    out.push_bytes(bytes[..std.num.min(bytes.len(), REPLY)])
+    out.resize(REPORT, 0)
+    let _ = mitosis.host.Libc.write(tell, out.view_of())
+    let _ = mitosis.host.Libc.close(tell)
+}
+
+/// Starts `count` copies, which stay until `end`, and gives each `command`, with `{}` replaced by its number.
+pub fn run(s: Source, prompt: str, command: str, count: u64, begun: u64, keep: bool) -> (Vec<Clone>, i32)
+    needs { std.tasks.Tasks, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.console.Failure } {
+    let tell: [i32; 2] = [0, 0]
+    let hold: [i32; 2] = [0, 0]
+    if mitosis.host.Libc.pipe(mut tell) != 0 || mitosis.host.Libc.pipe(mut hold) != 0 {
+        fail mitosis.console.Failure { text: "cannot make a pipe" }
+    }
+    let started: u64 = 0
+    for n in 1..=count {
+        let pid = mitosis.host.Libc.fork()
+        if pid == 0 {
+            let _ = mitosis.host.Libc.close(tell[0])
+            let _ = mitosis.host.Libc.close(hold[1])
+            child(n, begun, s, prompt, command.replace("{}", "$n"), tell[1], hold[0], keep)
+            mitosis.host.Libc.exit(0)
+        }
+        if pid > 0 { started += 1 }
+    }
+    let _ = mitosis.host.Libc.close(tell[1])
+    let out: Vec<Clone> = []
+    let buf: [u8; 256] = [0; 256]
+    while out.len() < started && mitosis.host.Libc.read(tell[0], mut buf) == REPORT.to_i64() {
+        let r = std.bytes.Reader.new(buf)
+        let number = (r.u32_le() ?? 0).to_u64()
+        let ok = (r.u32_le() ?? 0) == 1
+        let answered = r.u64_le() ?? 0
+        let alone = r.u64_le() ?? 0
+        let memory = r.u64_le() ?? 0
+        let end = std.bytes.find_byte(buf, 32, REPORT, 0)
+        out.push(Clone { number, answered, alone, memory, reply: std.text.from_utf8_lossy(buf[32..end]), ok })
+    }
+    (out, hold[1])
+}
+
+/// Ends the copies that `run` left alive.
+pub fn end(hold: i32) needs { mitosis.host.Host } {
+    let _ = mitosis.host.Libc.close(hold)
+    let status: [i32; 1] = [0]
+    while mitosis.host.Libc.wait(mut status) > 0 {}
+}

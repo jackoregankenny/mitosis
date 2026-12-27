@@ -1,0 +1,18 @@
+namespace mitosis.sigprobe
+extern service Signals {
+    fn install(sig: i32, handler: fn(i32) -> ()) -> u64 = "signal"
+    fn kill(pid: i32, sig: i32) -> i32 = "kill"
+    fn pid() -> i32 = "getpid"
+    fn write(fd: i32, data: [u8]) -> i64 = "write"
+    fn stop(rc: i32) = "_exit"
+}
+fn handler(sig: i32) needs { Signals } {
+        let _ = Signals.write(2,std.bytes.of_str("signal caught\n"))
+        Signals.stop(sig)
+}
+pub fn main() {
+    provide { Signals } {
+        let _ = Signals.install(30,{ x => handler(x) })
+        let _ = Signals.kill(Signals.pid(),30)
+    }
+}

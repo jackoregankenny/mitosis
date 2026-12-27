@@ -1,0 +1,32 @@
+namespace mitosis.net
+
+test "UDP preserves a blocked packet and limits each turn" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, std.Unsafe } {
+        let r = mitosis.virtio_tests.ram()?
+        let n = mitosis.net.Net.new(0)
+        defer { let _ = mitosis.host.Libc.close(n.kq) }
+        let .Some(rx) = mitosis.sock.open(false) else { assert false; return }
+        let .Some(tx) = mitosis.sock.open(false) else { assert false; return }
+        defer { let _ = mitosis.host.Libc.close(rx); let _ = mitosis.host.Libc.close(tx) }
+        assert mitosis.host.Libc.bind(rx, mitosis.sock.address(0x7f000001, 0)) == 0
+        assert mitosis.host.Libc.connect(tx, mitosis.sock.address(0x7f000001, mitosis.sock.port(rx))) == 0
+        mitosis.virtio_tests.accept(mut n.device, r, (1 << 1) | (1 << 15))
+        mitosis.virtio_tests.start(mut n.device, r, 0, 0, 64)
+        n.talks.push(mitosis.net.Talk { name: 1, local: 0x0a00020f, fd: rx, guest_port: 42, peer: 0x08080808, peer_port: 53, readable: true })
+        for i in 0..40u64 {
+            mitosis.virtio_tests.entry(r, 0, i, 0x40000000 + 65536 + 128 * i, 128, 2, 0)
+            std.ffi.MutPtr.from_raw<u16>(r.host + 4096).write_at(i + 2, i.to_u16())
+            assert mitosis.host.Libc.write(tx, [i.to_u8()]) == 1
+        }
+        std.ffi.MutPtr.from_raw<u16>(r.host + 4096).write_at(1, 40)
+        n.device.limit.update(mitosis.limits.Config { ops: .Some(mitosis.limits.Bucket { size: 1, refill_time: 60000, one_time_burst: .None }) })
+        n.work(0, r)
+        assert n.device.limit.blocked && n.device.queues[0].given == 1
+        n.device.limit = mitosis.limits.Limit {}
+        n.work(0, r)
+        assert n.device.queues[0].given == 33
+        n.work(0, r)
+        assert n.device.queues[0].given == 40
+        for i in 0..40u64 { assert std.ffi.Ptr.from_raw<u8>(r.host + 65536 + 128 * i).read_at(54) == i.to_u8() }
+    }
+}

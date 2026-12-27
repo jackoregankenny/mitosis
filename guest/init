@@ -1,0 +1,43 @@
+#!/bin/sh
+# The first program. Without a disk it runs a shell in memory. With one that holds a system, it moves there first.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=xterm PS1='mitosis# '
+if [ "$1" != moved ]; then
+  mount -t devtmpfs dev /dev 2>/dev/null
+  mkdir -p /dev/shm /dev/pts
+  mount -t tmpfs -o mode=1777 shm /dev/shm
+  mount -t devpts devpts /dev/pts
+  mount -t proc proc /proc
+  ln -s /proc/self/fd /dev/fd; ln -s fd/0 /dev/stdin; ln -s fd/1 /dev/stdout; ln -s fd/2 /dev/stderr
+  mount -t sysfs sys /sys
+  if [ "$(uname -m)" = x86_64 ] || ls /proc/device-tree | grep -q ^virtio@; then
+    for m in virtio_mmio failover net_failover virtio_net af_packet virtio_balloon virtio_blk crc16 mbcache jbd2 ext4; do
+      [ ! -f /drivers/$m.ko ] || insmod /drivers/$m.ko
+    done
+  fi
+  echo 100 > /proc/sys/vm/watermark_scale_factor
+  ip link set lo up
+  if [ -d /sys/class/net/eth0 ]; then
+    ip addr add 10.0.2.15/24 dev eth0
+    ip link set eth0 up
+    ip route add default via 10.0.2.2
+  fi
+  if [ -b /dev/vda ] && mount -t ext4 /dev/vda /mnt 2>/dev/null; then
+    if [ -x /mnt/bin/sh ]; then
+      cp /init /mnt/.init
+      [ ! -f /.agent ] || cp /.agent /mnt/.agent
+      for d in dev proc sys; do mkdir -p /mnt/$d; mount --move /$d /mnt/$d; done
+      exec switch_root /mnt /.init moved
+    fi
+    umount /mnt
+  fi
+fi
+[ ! -d /sys/class/net/eth0 ] || echo "nameserver 10.0.2.3" > /etc/resolv.conf
+hostname mitosis
+echo "up in $(cut -d' ' -f1 /proc/uptime)s: $(uname -srm)"
+cd /root
+[ ! -x /.agent ] || [ ! -d /sys/class/net/eth0 ] || setsid /.agent </dev/null >/dev/null 2>&1 &
+# The shell breaks a long command where it thinks the line ends, which would garble what `fork` reads back.
+stty -F /dev/ttyS0 cols 4000
+setsid sh -c 'exec sh -i </dev/ttyS0 >/dev/ttyS0 2>&1'
+sync
+poweroff -f

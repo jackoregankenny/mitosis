@@ -1,0 +1,339 @@
+/// Freezing a machine to two files, and making any number of running copies from them.
+/// `memory` is the guest's RAM, byte for byte. `state` is everything else.
+namespace mitosis.machine
+
+priv const MAGIC: u32 = 0x4f54_494d
+/// Raise this whenever the bytes of `state` change meaning. Other versions are refused, never guessed at.
+priv const VERSION: u32 = 8
+/// A Firecracker snapshot wraps this state in a header and one line of JSON.
+pub const FIRECRACKER_HEADER: str = "MITOSIS-FIRECRACKER 1\n"
+
+/// A frozen machine, read once and used for every copy.
+pub struct Frozen {
+    priv origin: u64
+    priv version: u32
+    pub ram: u64
+    /// The processor, its interrupts and its clock. Copies carry on from there.
+    pub parked: bool = false
+    pub states: Vec<Vec<u8>> = []
+    priv cpu: Vec<u8>
+    priv line: bool
+    priv uart: std.bytes.Bytes
+    pub has_disk: bool
+    pub has_net: bool
+    pub net_count: u64
+    /// How many disks, of which `has_disk` tells whether there are any.
+    pub disks: u64
+    pub has_vsock: bool
+    /// Their state, disks first and the vsock last. Checked when it is thawed, because only then is there memory to check it against.
+    priv devices: std.bytes.Bytes
+    pub has_balloon: bool
+    priv legacy_balloon: bool = false
+}
+
+pub fn Frozen.count(f: Frozen) -> u64 { if f.states.len() == 0 { 1 } else { f.states.len() } }
+
+/// Everything but RAM. The machine must not be running, and stays usable.
+pub fn Machine.freeze(m: Machine) -> Vec<u8> needs { mitosis.host.Cpu, mitosis.host.Host } fails { mitosis.host.Refused } {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(MAGIC)
+    out.push_u32_le(VERSION)
+    out.push_u32_le(mitosis.host.Cpu.kind())
+    out.push_u64_le(m.ram)
+    // Low byte counts CPUs. Bits 8 and 9 mark parked CPUs and legacy ARM RAM.
+    out.push_u32_le(m.count.to_u32() | (if m.parked { 256 } else { 0 }) | (if m.base == 0x40000000 { 512 } else { 0 }))
+    if m.count > 1 {
+        if m.states.len() != m.count { fail mitosis.host.Refused { call: "CPUs still running", code: -1 } }
+        for i in 1..m.count {
+            out.push_u32_le(m.states[i].len().to_u32())
+            out.push_bytes(m.states[i])
+        }
+    }
+    let cpu = if m.count == 1 { mitosis.host.Cpu.freeze(m.vcpu)? } else { m.states[0].clone() }
+    out.push_u32_le(cpu.len().to_u32())
+    out.push_bytes(cpu)
+    out.push_byte(if m.line { 1 } else { 0 })
+    m.uart.freeze(mut out)
+    // Bits 3 to 5 count the disks after the first. Bit 6 marks a balloon, bit 7 its extended state.
+    let more = if m.disks.len() > 1 { (m.disks.len() - 1).to_u8() } else { 0 }
+    out.push_byte((if m.disks.len() > 0 { 1 } else { 0 }) | (if m.nets.len() > 0 { 2 } else { 0 }) | (if m.vsocks.len() == 1 { 4 } else { 0 }) | (more << 3) | (if m.balloons.len() == 1 { 192 } else { 0 }))
+    out.push_byte(m.nets.len().to_u8())
+    for d in m.disks {
+        out.push_u64_le(d.size)
+        d.device.freeze(mut out)
+    }
+    for n in m.nets { n.freeze(mut out) }
+    for v in m.vsocks { v.freeze(mut out) }
+    for b in m.balloons { b.freeze(mut out) }
+    let now = mitosis.host.Os.micros()
+    out.push_byte(m.rng.len().to_u8())
+    for d in m.rng { d.freeze(mut out); d.limit.freeze(mut out, now) }
+    for d in m.disks { d.device.limit.freeze(mut out, now) }
+    for n in m.nets { n.device.limit.freeze(mut out, now); n.tx.freeze(mut out, now) }
+    out.push_bytes([m.power.data, m.power.direction, m.power.sense, m.power.both, m.power.event, m.power.enable, m.power.edges, m.power.alternate])
+    out.into_vec()
+}
+
+/// Writes RAM to the empty file `fd`, leaving holes where the guest never wrote.
+pub fn Machine.save_memory(m: Machine, fd: i32) needs { mitosis.host.Host, std.Unsafe } fails { mitosis.host.Refused } {
+    if mitosis.host.Libc.truncate(fd, m.ram.to_i64()) != 0 { fail mitosis.host.Refused { call: "ftruncate", code: -1 } }
+    // Without a file underneath, all that there is belongs to this process. Even looking at the rest would take memory.
+    let parts = if m.backing == -1 { mitosis.host.Os.own(m.mem, m.ram)? } else { [mitosis.host.Range { at: 0, len: m.ram }].to_vec() }
+    let full: Vec<mitosis.host.Range> = []
+    for p in parts {
+        let at = p.at
+        while at < p.at + p.len {
+            let page = std.ffi.Ptr.from_raw<u64>(m.mem + at)
+            let i: u64 = 0
+            while i < PAGE / 8 && page.read_at(i) == 0 { i += 1 }
+            if i < PAGE / 8 { full.push(mitosis.host.Range { at, len: PAGE }) }
+            at += PAGE
+            if at % PIECE == 0 { mitosis.host.Os.unsee(m.mem, at) }
+        }
+    }
+    let _ = m.save(fd, full)?
+}
+
+/// Writes to `fd`, which holds the memory this machine was thawed from, only what has changed since. Returns how much.
+/// `base` is that file as the machine has it mapped. Anonymous replacements also need saving, even when untouched.
+pub fn Machine.save_changes(m: Machine, fd: i32, base: i32, verify: bool) -> u64 needs { mitosis.host.Host } fails { mitosis.host.Refused } {
+    let ranges = mitosis.host.Os.changed(m.mem, m.ram, base, verify)?
+    if m.balloons.len() == 0 { return m.save(fd, ranges)? }
+    // A discarded page may have been used again. Count and write it once.
+    let dirty = m.balloons[0].discarded.clone()
+    // Clean anonymous pages differ only where the parent held nonzero data.
+    let original = mitosis.host.Os.map(m.ram, base, false, false)?
+    defer { let _ = mitosis.host.Libc.unmap(original, m.ram) }
+    let zero = mitosis.host.Os.map(PAGE, -1, false, false)?
+    defer { let _ = mitosis.host.Libc.unmap(zero, PAGE) }
+    for i in 0..dirty.len() {
+        if dirty[i] != 0 && mitosis.host.Libc.compare(original + i * PAGE, zero, PAGE) == 0 { dirty[i] = 0 }
+    }
+    for r in ranges {
+        for page in r.at / PAGE..(r.at + r.len + PAGE - 1) / PAGE { dirty[page] = 1 }
+    }
+    let parts: Vec<mitosis.host.Range> = []
+    let i: u64 = 0
+    while i < dirty.len() {
+        if dirty[i] == 0 { i += 1; continue }
+        let start = i
+        while i < dirty.len() && dirty[i] != 0 { i += 1 }
+        parts.push(mitosis.host.Range { at: start * PAGE, len: (i - start) * PAGE })
+    }
+    m.save(fd, parts)?
+}
+
+pub fn Frozen.disk_size(f: Frozen) -> Option<u64> {
+    let r = std.bytes.Reader.new(f.devices.view_of())
+    r.u64_le()
+}
+
+priv fn restore(f: Frozen, ram: mitosis.virtio.Ram, mut disks: Vec<mitosis.disk.Disk>, mut nets: Vec<mitosis.net.Net>, mut vsocks: Vec<mitosis.vsock.Vsock>, mut balloons: Vec<mitosis.balloon.Balloon>, mut rng: Vec<mitosis.virtio.Device>, mut power: Power, trial: bool) -> Option<()> {
+    let r = std.bytes.Reader.new(f.devices.view_of())
+    if f.disks != disks.len() || f.net_count != nets.len() || f.has_vsock != (vsocks.len() == 1) { return .None }
+    for d in mut disks {
+        // The guest will not notice that its disk changed size.
+        let size = r.u64_le()?
+        if d.fd >= 0 && d.size != size { return .None }
+        d.device.thaw(mut r, ram)?
+    }
+    for n in mut nets { n.thaw(mut r, ram, f.version)? }
+    for v in mut vsocks { v.thaw(mut r, ram)? }
+    for b in mut balloons {
+        if f.legacy_balloon { b.legacy(mut r, ram)? } else { b.thaw(mut r, ram)? }
+    }
+    if f.version == 4 { if r.remaining() != 0 || rng.len() != 0 { return .None }; return .Some(()) }
+    let count = r.u8()?
+    if trial && count == 1 { rng.push(entropy()) }
+    if count.to_u64() != rng.len() { return .None }
+    for d in mut rng { d.thaw(mut r, ram)?; d.limit.thaw(mut r)? }
+    for d in mut disks { d.device.limit.thaw(mut r)? }
+    for n in mut nets { n.device.limit.thaw(mut r)?; n.tx.thaw(mut r)? }
+    let b = r.take(8)?
+    power = Power { data: b[0], direction: b[1], sense: b[2], both: b[3], event: b[4], enable: b[5], edges: b[6], alternate: b[7] }
+    if r.remaining() == 0 { .Some(()) } else { .None }
+}
+
+/// Reads `state` back. `.None` means it is damaged, from another version, or from another kind of host.
+pub fn Frozen.parse(bytes: [u8]) -> Option<Frozen> needs { mitosis.host.Cpu } {
+    let r = std.bytes.Reader.new(bytes)
+    if r.u32_le()? != MAGIC { return .None }
+    let version = r.u32_le()?
+    if (version != VERSION && version != 7 && version != 6 && version != 5 && version != 4) || r.u32_le()? != mitosis.host.Cpu.kind() { return .None }
+    let ram = r.u64_le()?
+    if ram == 0 || ram > 1 << 40 || ram % PAGE != 0 { return .None }
+    let states: Vec<Vec<u8>> = []
+    // The device and SMP branches both wrote 5 and 6. A CPU record is
+    // longer than 32 bytes, while the SMP count is in 2..32.
+    let first = r.u32_le()?
+    let old_smp = (version == 5 || version == 6) && first >= 2 && first <= 32
+    let layout = if old_smp { 4 } else { version }
+    let flags: u32 = if old_smp { first | 512 | (if version == 6 { 256 } else { 0 }) } else if version == 4 || version == 5 { 513 } else if version == 6 { 1 } else { first }
+    let count = (flags & 255).to_u64()
+    let parked = flags & 256 != 0
+    let origin: u64 = if flags & 512 != 0 { 0x40000000 } else { RAM }
+    if flags > 1023 || count == 0 || count > 32 || (count == 1 && parked) { return .None }
+    if count > 1 {
+        states.push([])
+        for _i in 1..count {
+            let n = r.u32_le()?.to_u64()
+            if n > 65536 { return .None }
+            states.push(std.slice.to_vec(r.take(n)?))
+        }
+    }
+    let size = if version < 7 && !old_smp { first } else { r.u32_le()? }
+    let cpu = std.slice.to_vec(r.take(size.to_u64())?)
+    let flag = r.u8()?
+    if flag > 1 { return .None }
+    let line = flag == 1
+    let console = mitosis.uart.Uart.thaw(mut r)?
+    let uart = std.bytes.Bytes.new()
+    console.freeze(mut uart)
+    let has = r.u8()?
+    let more = ((has >> 3) & 7).to_u64()
+    let net_count = if layout == 4 { ((has >> 1) & 1).to_u64() } else { r.u8()?.to_u64() }
+    if has & 192 == 128 || (version != 4 && version != VERSION && has >> 6 != 0) || net_count > 8 || (has & 2 != 0) != (net_count > 0) { return .None }
+    if more >= DISKS || (more > 0 && has & 1 == 0) { return .None }
+    let devices = std.bytes.Bytes.new()
+    devices.push_bytes(r.take(r.remaining())?)
+    let f = Frozen { version: layout, net_count, parked, origin, states, ram, cpu, line, uart, has_disk: has & 1 != 0, has_net: has & 2 != 0, disks: more + (has & 1).to_u64(), has_vsock: has & 4 != 0, devices, has_balloon: has & 64 != 0, legacy_balloon: has & 192 == 64 }
+    // Memory of the right size, at no real address, is enough to see that the devices' state is whole.
+    let trial = mitosis.virtio.Ram { host: 0, base: if mitosis.host.Cpu.kind() == mitosis.host.X86 { 0 } else { origin }, size: ram }
+    // A read-only disk offers the guest all that others do, and more.
+    let disks: Vec<mitosis.disk.Disk> = []
+    for _i in 0..f.disks { disks.push(mitosis.disk.Disk.read_only(-1, 0)) }
+    let nets: Vec<mitosis.net.Net> = []
+    for i in 0..f.net_count { nets.push(mitosis.net.Net.blank()) }
+    let vsocks: Vec<mitosis.vsock.Vsock> = if f.has_vsock { [mitosis.vsock.Vsock.blank()] } else { [] }
+    let balloons: Vec<mitosis.balloon.Balloon> = if f.has_balloon { [mitosis.balloon.Balloon.new(ram)] } else { [] }
+    let rng: Vec<mitosis.virtio.Device> = []
+    let power = Power {}
+    restore(f, trial, mut disks, mut nets, mut vsocks, mut balloons, mut rng, mut power, true)?
+    .Some(move f)
+}
+
+/// A new machine that carries on from `f`, with its own memory, identity and random numbers. `memory` is the RAM file.
+/// `with` must hold what the frozen machine had. The disks are those it had, or copies, in the same order.
+pub fn Machine.thaw(f: Frozen, memory: i32, move with: Fittings) -> Machine
+    needs { mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.host.Refused } {
+    // Reading past the end of a file that is too short would kill this process.
+    if mitosis.host.Libc.seek(memory, 0, 2) != f.ram.to_i64() { fail mitosis.host.Refused { call: "mapping the memory file, which has the wrong size", code: -1 } }
+    let m = Machine.thaw_at(f, mitosis.host.Os.map(f.ram, memory, false, true)?, move with)?
+    m.backing = memory
+    m
+}
+
+pub fn Machine.thaw_at(f: Frozen, base: u64, move with: Fittings) -> Machine
+    needs { mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.host.Refused } {
+    let with = with
+    with.balloon = f.has_balloon
+    let m = assemble(if f.states.len() == 0 { 1 } else { f.states.len() },base, f.ram, f.origin, move with)?
+    m.backing = -2
+    if f.states.len() == 0 { mitosis.host.Cpu.thaw(m.vcpu, f.cpu, 0)? } else {
+        m.parked = f.parked
+        m.count = f.states.len()
+        m.states = f.states.clone()
+        m.states[0] = f.cpu.clone()
+    }
+    let r = std.bytes.Reader.new(f.uart.view_of())
+    if mitosis.uart.Uart.thaw(mut r) is .Some(u) { m.uart = u }
+    m.line = f.line
+    let ram = m.guest()
+    if restore(f, ram, mut m.disks, mut m.nets, mut m.vsocks, mut m.balloons, mut m.rng, mut m.power, false) is .None { fail mitosis.host.Refused { call: "restoring the devices, which are not those of the frozen machine", code: -1 } }
+    for d in mut m.rng { if d.live() { d.pending = d.queues[0].waiting(ram) ?? 0 } }
+    // A snapshot can fall between batches of a single notification.
+    for d in mut m.disks { if d.device.live() { d.device.pending = d.device.queues[0].waiting(ram) ?? 0 } }
+    for n in mut m.nets {
+        if n.device.live() { n.device.pending = n.device.queues[1].waiting(ram) ?? 0 }
+        n.wake(ram)
+    }
+    for v in mut m.vsocks {
+        if v.device.live() { v.device.pending = v.device.queues[1].waiting(ram) ?? 0 }
+        v.wake(ram)
+    }
+    for i in 0..m.disks.len() {
+        m.disk_lines[i] = m.disks[i].device.interrupt != 0
+    }
+    for i in 0..m.nets.len() {
+        m.net_lines[i] = m.nets[i].device.interrupt != 0
+    }
+    for v in m.vsocks { m.vsock_line = v.device.interrupt != 0 }
+    m.fresh = true
+    // With more processors, `resume_all` restores the interrupt controller, and only then can its lines be set.
+    if m.count == 1 { m.raise_lines()? }
+    m
+}
+
+/// Tells the interrupt controller the level of every line, and a new copy that it is one. Only after the controller has its
+/// state back, because restoring it overwrites what the lines did before.
+fn Machine.raise_lines(mut m: Machine) needs { mitosis.host.Cpu } fails { mitosis.host.Refused } {
+    for i in 0..m.disks.len() { mitosis.host.Cpu.line(m.vcpu, disk_spi(i), m.disk_lines[i])? }
+    for i in 0..m.nets.len() { mitosis.host.Cpu.line(m.vcpu, net_spi(i), m.net_lines[i])? }
+    if m.base != 0 {
+        m.power_line = m.power.raw() & m.power.enable != 0
+        mitosis.host.Cpu.line(m.vcpu, GPIO_SPI, m.power_line)?
+    }
+    for d in m.rng {
+        m.rng_line = d.interrupt != 0
+        mitosis.host.Cpu.line(m.vcpu, RNG_SPI, m.rng_line)?
+    }
+    for b in m.balloons {
+        m.balloon_line = b.device.interrupt != 0
+        mitosis.host.Cpu.line(m.vcpu, if m.base == 0x40000000 { 13 } else { BALLOON_SPI }, m.balloon_line)?
+    }
+    for (spi, level) in [(UART_SPI, m.line), (VSOCK_SPI, m.vsock_line)] {
+        mitosis.host.Cpu.line(m.vcpu, spi, level)?
+    }
+    if m.fresh {
+        if m.base == 0 { m.vcpu.generation_changed = true }
+        mitosis.host.Cpu.line(m.vcpu, IDENTITY_SPI, true)?
+        if m.base != 0 { mitosis.host.Cpu.line(m.vcpu, IDENTITY_SPI, false)? }
+        m.fresh = false
+    }
+}
+
+/// Snapshot comparison includes writes made by devices. Only advance the
+/// reference after both files have been published successfully.
+pub fn Machine.remember(m: Machine, shadow: u64) needs { mitosis.host.Libc } {
+    let at: u64 = 0
+    while at < m.ram {
+        if mitosis.host.Libc.compare(m.mem + at,shadow + at,4096) != 0 {
+            let _ = mitosis.host.Libc.copy(shadow + at,m.mem + at,4096)
+        }
+        at += 4096
+    }
+}
+
+pub fn Machine.delta(m: Machine, fd: i32, shadow: u64, existing: bool)
+    needs { mitosis.host.Host, mitosis.host.Cpu } fails { mitosis.host.Refused } {
+    let log = mitosis.host.Cpu.dirty(m.vcpu,m.ram)?
+    if existing && mitosis.host.Libc.seek(fd,0,2) != m.ram.to_i64() {
+        fail mitosis.host.Refused { call: "Diff memory file has the wrong size", code: -1 }
+    }
+    if mitosis.host.Libc.truncate(fd,m.ram.to_i64()) != 0 { fail mitosis.host.Refused { call: "ftruncate", code: -1 } }
+    // A previous delta may have advanced the shadow past this destination.
+    let reference = if existing { mitosis.host.Os.map(m.ram,fd,false,false)? } else { shadow }
+    defer { if existing { let _ = mitosis.host.Libc.unmap(reference,m.ram) } }
+    let holes: Vec<(u64,u64)> = []
+    let end: u64 = 0
+    let at: u64 = 0
+    while at < m.ram {
+        let page = at / 4096
+        let written = log.len() > 0 && (log[page / 64] >> (page % 64)) & 1 != 0
+        let changed = written || mitosis.host.Libc.compare(m.mem + at,reference + at,4096) != 0
+        if changed && mitosis.host.Libc.write_at(fd,m.mem + at,4096,at.to_i64()) != 4096 {
+            fail mitosis.host.Refused { call: "writing Diff page", code: -1 }
+        }
+        if changed {
+            if at > end { holes.push((end,at-end)) }
+            end = at + 4096
+        }
+        at += 4096
+    }
+    // APFS may allocate clean pages between nearby writes. A merge treats
+    // every allocated byte as data, including explicit zero pages.
+    if !existing {
+        if end < m.ram { holes.push((end,m.ram-end)) }
+        for (start,length) in holes { mitosis.host.Os.hole(fd,start,length)? }
+    }
+}

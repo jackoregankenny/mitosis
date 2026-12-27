@@ -1,0 +1,10 @@
+{
+  "about": "Blender without a window. It draws with the CPU: there is no GPU in here.",
+  "memory_mb": 512,
+  "files": [{"from": "scene.py", "to": "/work/scene.py"}],
+  "steps": ["apk add --no-cache blender-headless font-dejavu py3-cattrs py3-requests", "ln -s blender-headless /usr/bin/blender"],
+  "env": ["TEXT=blender", "SIZE=160x90", "SAMPLES=8"],
+  "cwd": "/work",
+  "warm": "blender -b --factory-startup -P scene.py -- /tmp/warm.png && rm /tmp/warm.png",
+  "check": "blender -b --factory-startup -P scene.py -- /tmp/check.png && test $(head -c 4 /tmp/check.png | tail -c 3) = PNG"
+}

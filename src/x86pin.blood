@@ -1,0 +1,14 @@
+/// Test helper for the minimal initrd, which lacks taskset.
+/// Bind the calling shell to CPU 1 so the next command inherits its affinity.
+namespace mitosis.x86pin
+
+extern service Affinity {
+    fn parent(number: i64) -> i64 = "syscall"
+    fn set(number: i64, pid: i64, size: i64, @ptr mask: [u64]) -> i64 = "syscall"
+}
+
+pub fn main() -> u8 {
+    provide { Affinity } {
+        if Affinity.set(203, Affinity.parent(110), 8, [2]) == 0 { 0 } else { 1 }
+    }
+}

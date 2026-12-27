@@ -1,0 +1,107 @@
+namespace mitosis.devices_tests
+
+test "a device tree has the layout the kernel checks" {
+    let t = mitosis.fdt.Tree.new()
+    t.begin("")
+    t.cells("#address-cells", [2])
+    t.text("compatible", ["a", "bc"])
+    t.cells("#address-cells", [1])
+    t.end()
+    let b = t.finish()
+    assert b[0..4].eq([0xd0, 0x0d, 0xfe, 0xed])
+    assert b.len() == 40 + 16 + (8 + 16 + 20 + 16 + 4 + 4) + 15 + 11
+}
+
+test "the serial port prints, and raises its line only when asked" {
+    let u = mitosis.uart.Uart.new()
+    u.write(0, 'h')
+    assert u.output.view_of().eq(b"h") && !u.irq()
+    u.write(1, 2)
+    assert u.irq() && u.read(2) & 0xf == 2 && !u.irq()
+}
+
+test "typed bytes arrive in order and clear the line" {
+    let u = mitosis.uart.Uart.new()
+    u.write(1, 1)
+    assert u.read(5) & 1 == 0
+    u.type_in(b"ab")
+    assert u.irq() && u.read(2) & 0xf == 4
+    assert u.read(0) == 'a' && u.read(0) == 'b' && !u.irq()
+}
+
+test "junk is not a kernel" {
+    let junk: Vec<u8> = [1, 2, 3]
+    assert (try mitosis.kernel.open(move junk)).is_err()
+}
+
+test "a frozen serial port comes back as it was" {
+    let u = mitosis.uart.Uart.new()
+    u.write(1, 1)
+    u.write(7, 0x5a)
+    u.type_in(b"xyz")
+    assert u.read(0) == 'x'
+    let b = std.bytes.Bytes.new()
+    u.freeze(mut b)
+    let r = std.bytes.Reader.new(b.view_of())
+    let .Some(copy) = mitosis.uart.Uart.thaw(mut r) else { assert false; return }
+    assert r.remaining() == 0 && copy.irq() && copy.read(7) == 0x5a
+    assert copy.read(0) == 'y' && copy.read(0) == 'z' && !copy.irq()
+}
+
+test "a cut-off serial port state is refused" {
+    let r = std.bytes.Reader.new(b"\x01\x02\x03")
+    assert mitosis.uart.Uart.thaw(mut r).is_none()
+}
+
+test "a bzImage needs a relocatable 64-bit entry and space to decompress" {
+    let image: Vec<u8> = Vec.filled(4096, 0)
+    image[0x1f1] = 4
+    image[0x202] = 'H'
+    image[0x203] = 'd'
+    image[0x204] = 'r'
+    image[0x205] = 'S'
+    image[0x206] = 12
+    image[0x207] = 2
+    image[0x234] = 1
+    image[0x236] = 1
+    let small = image.clone()
+    assert (try mitosis.kernel.open(move small)).is_err()
+    image[0x263] = 4
+    let good = image.clone()
+    assert (try mitosis.kernel.open(move good)).is_ok()
+    image[0x236] = 0
+    assert (try mitosis.kernel.open(move image)).is_err()
+}
+
+test "x86 ELF loads stay inside both the file and guest memory" {
+    let a: Vec<u8> = Vec.filled(128, 0)
+    a[0] = 127
+    a[1] = 'E'
+    a[2] = 'L'
+    a[3] = 'F'
+    a[4] = 2
+    a[5] = 1
+    a[6] = 1
+    a[16] = 2
+    a[18] = 62
+    a[20] = 1
+    a[26] = 16
+    a[32] = 64
+    a[52] = 64
+    a[54] = 56
+    a[56] = 1
+    a[64] = 1
+    a[72] = 120
+    a[90] = 16
+    a[96] = 8
+    a[104] = 16
+    let ok = a.clone()
+    assert (try mitosis.kernel.open(move ok)).is_ok()
+    for i in [31u64, 39, 56, 79, 95, 103, 111] {
+        let bad = a.clone()
+        bad[i] = 255
+        assert (try mitosis.kernel.open(move bad)).is_err()
+    }
+    a[24] = 8
+    assert (try mitosis.kernel.open(move a)).is_err()
+}

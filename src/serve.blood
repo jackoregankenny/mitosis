@@ -1,0 +1,1037 @@
+/// The control API: HTTP over a socket file, and over TCP to those who hold the token.
+/// The server forks a process for each request and keeps nothing in memory, so it can be killed and started again while
+/// the machines run. For the same reason it must never start a thread: see `mitosis.keeper` for who does the work.
+namespace mitosis.serve
+
+priv const MOST: u64 = 120
+/// A year of seconds.
+priv const LONGEST: u64 = 31_536_000
+/// Bytes of a program's output that an answer may hold. A stream has no limit.
+priv const OUTPUT: u64 = 16 << 20
+priv const JSON: u64 = 4 << 20
+/// Requests at once. Each has a process, for as long as a command's output or a connection to a port goes on, and 100
+/// machines may well have several of those each.
+priv const REQUESTS: u64 = 1024
+
+@derive(std.Json)
+priv struct Create {
+    durable: bool = false
+    vcpu_count: Option<u64> = .None
+    from: str = "base"
+    count: u64 = 1
+    mcp: bool = false
+    /// What is left out is as the snapshot says: see saved.blood.
+    ports: Option<Vec<mitosis.keeper.Port>> = .None
+    internet: Option<bool> = .None
+    ttl_s: Option<u64> = .None
+    env: Vec<str> = []
+    cwd: str = ""
+    /// The most memory it can have, or 0 for what the snapshot has. Other sizes than that need `from` to be "base".
+    memory_mb: u64 = 0
+    /// How long to wait for room in the pool.
+    wait_s: u64 = 0
+    balloon_mib: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct Run {
+    cmd: Vec<str>
+    env: Vec<str> = []
+    cwd: str = ""
+    stdin: str = ""
+    timeout_ms: u64 = 0
+    stream: bool = false
+    output_bytes: u64 = 16777216
+}
+
+@derive(std.Json)
+priv struct Snap {
+    mcp: bool = false
+    durable: bool = false
+    name: str = ""
+    full: bool = false
+    verify: bool = false
+    /// What the snapshot remembers beyond what its machine does.
+    env: Vec<str> = []
+    cwd: str = ""
+    ports: Option<Vec<u16>> = .None
+    internet: Option<bool> = .None
+    ttl_s: Option<u64> = .None
+    keep_login: bool = false
+}
+
+@derive(std.Json)
+priv struct Seen {
+    vcpu_count: u64
+    id: str
+    from: str
+    /// running, paused, off or unresponsive
+    state: str
+    created: u64
+    expires: u64
+    internet: bool
+    ports: Vec<mitosis.keeper.Port>
+    /// What this machine costs the host beyond what it shares.
+    memory_bytes: u64
+    /// It holds a login, and so do its copies: see logins.blood.
+    login: bool
+    /// What it has at most, and how much of that it was talked out of for now.
+    memory_max_bytes: u64
+    balloon_bytes: u64
+    /// The pool has stopped it for lack of memory: see `mitosis.pool`.
+    held: bool
+}
+
+@derive(std.Json)
+priv struct Machines { machines: Vec<Seen> }
+
+@derive(std.Json)
+priv struct Snapshot {
+    id: str
+    machine: str
+    parent: str
+    created: u64
+    changed_bytes: u64
+    took_us: u64
+    /// The rest is added when it is listed. The sizes count what is shared with others too.
+    disk_bytes: u64 = 0
+    memory_bytes: u64 = 0
+    /// Only the names.
+    env: Vec<str> = []
+    cwd: str = ""
+    ports: Vec<u16> = []
+    internet: bool = false
+    ttl_s: u64 = 0
+    login: bool = false
+}
+
+@derive(std.Json)
+priv struct Snapshots { snapshots: Vec<Snapshot> }
+
+@derive(std.Json)
+priv struct Ran { exit_code: u64, signal: u64, timed_out: bool, stdout: str, stderr: str, truncated: bool }
+
+@derive(std.Json)
+priv struct Bad { error: str }
+
+@derive(std.Json)
+priv struct Health { ok: bool, machines: u64 }
+
+@derive(std.Json)
+priv struct Part { @std.Json(omit_empty) stdout: str = "", @std.Json(omit_empty) stderr: str = "" }
+
+@derive(std.Json)
+priv struct Last { exit_code: u64, signal: u64, timed_out: bool }
+
+priv fn wrong(status: u64, text: str) -> mitosis.http.Wrong { mitosis.http.wrong(status, text) }
+
+priv fn failed(f: mitosis.console.Failure) -> mitosis.http.Wrong { wrong(500, f.text) }
+
+/// 12 random hexadecimal digits.
+priv fn fresh() -> str needs { mitosis.host.Host } { digits(6) }
+
+priv fn digits(bytes: u64) -> str needs { mitosis.host.Host } {
+    let raw: Vec<u8> = Vec.filled(bytes, 0)
+    mitosis.host.Os.random(mut raw)
+    let b = std.bytes.Bytes.new()
+    for x in raw { b.push_hex(x.to_u64(), 2, .Lower) }
+    b.to_str() catch { _e => "" }
+}
+
+/// Names become folders, so they may hold little.
+pub fn good_name(s: str) -> bool {
+    if s.len() == 0 || s.len() > 40 || s.byte(0) == '.' { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') { return false }
+    }
+    true
+}
+
+priv fn read_json<T: std.Json>(path: str) -> Option<T> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { _e => return .None }
+    .Some(std.json.decode_bytes<T>(bytes) catch { _e => return .None })
+}
+
+/// The JSON body of a request. An empty one stands for {}.
+priv fn asked<T: std.Json>(fd: i32, mut r: mitosis.http.Request) -> T needs { mitosis.host.Host } fails { mitosis.http.Wrong } {
+    if r.length > JSON { fail wrong(413, "the request is too large") }
+    let all = std.bytes.Bytes.new()
+    while true {
+        let .Some(piece) = r.more(fd) else { fail wrong(400, "the request ended early") }
+        if piece.len() == 0 { break }
+        if all.len() + piece.len() > JSON { fail wrong(413, "the request is too large") }
+        all.push_bytes(piece)
+    }
+    if all.len() == 0 { all.push_str("{}") }
+    std.json.decode_bytes<T>(all.view_of()) catch { e => fail wrong(400, "bad JSON: ${std.json.Bad.format_in(e, all.view_of())}") }
+}
+
+/// The process of a machine: 0 if it has ended, or -1 if that cannot be told. Its lock says so even when it answers
+/// nothing: once enough connections wait for a hung process, macOS refuses more just as if there were none.
+fn keeper(id: str) -> i32 needs { mitosis.host.Host } {
+    let fd = mitosis.outside.open("machines/$id/lock", .Both) catch { _e => {
+        // One from before there were locks.
+        let .Some(fd) = mitosis.sock.reach_file("machines/$id/control") else { return if mitosis.sock.refused("machines/$id/control") { 0 } else { -1 } }
+        let pid = mitosis.host.Os.owner(fd)
+        let _ = mitosis.host.Libc.close(fd)
+        return if pid > 1 { pid } else { -1 }
+    } }
+    let pid = mitosis.host.Os.claimant(fd)
+    let _ = mitosis.host.Libc.close(fd)
+    pid
+}
+
+/// Gives a keeper one order. `.None` if there is no keeper any more, or it does not answer in time. Such an order is not
+/// carried out later either, unless the keeper hung in the very middle of it.
+priv fn order(id: str, text: str) -> Option<mitosis.keeper.Reply> needs { mitosis.host.Host } {
+    let fd = mitosis.sock.reach_file("machines/$id/control")?
+    defer { let _ = mitosis.host.Libc.close(fd) }
+    // A snapshot takes as long as writing the memory does.
+    let deadline = mitosis.host.Os.micros() + if text.starts_with("snapshot") { 600_000_000 } else { 3_000_000 }
+    // Half a second is plenty to say how it went.
+    if !mitosis.http.send(fd, std.bytes.of_str("${deadline - 500_000} $text\n")) { return .None }
+    let all = std.bytes.Bytes.new()
+    let buf: [u8; 1024] = [0; 1024]
+    while true {
+        let now = mitosis.host.Os.micros()
+        if now >= deadline || !mitosis.console.ready(fd, ((deadline - now) / 1000).to_i32()) { return .None }
+        let n = mitosis.host.Libc.read(fd, mut buf)
+        if n < 0 { return .None }
+        if n == 0 { break }
+        all.push_bytes(buf[..n.to_u64()])
+    }
+    let r = std.json.decode_bytes<mitosis.keeper.Reply>(all.view_of()) catch { _e => return .None }
+    if r.late { .None } else { .Some(r) }
+}
+
+/// Why a keeper did not answer.
+priv fn silent(id: str) -> mitosis.http.Wrong needs { mitosis.host.Host } {
+    if keeper(id) == 0 { wrong(409, "the machine is off") } else { wrong(500, "the machine does not respond") }
+}
+
+priv fn remove(path: str) -> bool needs { std.sys.Fs, mitosis.host.Host } {
+    // Renaming first means that nobody finds it half deleted.
+    let guard = mitosis.pool.draft() catch { _e => return false }
+    defer { let _ = mitosis.host.Libc.close(guard) }
+    let to = "making/${fresh()}"
+    let moved = mitosis.outside.rename(path, to) catch { _e => false }
+    let place = if moved { to } else { path.clone() }
+    std.sys.Fs.remove_tree(place) catch { _e => return !(std.sys.Fs.exists(place) ?? true) }
+    true
+}
+
+/// Ends a machine at once and forgets it. False if something of it is left. Nothing is removed before its process is gone.
+priv fn end(id: str) -> bool needs { std.sys.Fs, mitosis.host.Host } {
+    let deadline = mitosis.host.Os.micros() + 10_000_000
+    while true {
+        let pid = keeper(id)
+        if pid == 0 { break }
+        if pid < 0 || mitosis.host.Os.micros() > deadline { return false }
+        let handle = mitosis.host.Os.process_handle(pid)
+        if handle >= 0 {
+            defer { let _ = mitosis.host.Libc.close(handle) }
+            // Verify ownership again after acquiring a stable reference.
+            if keeper(id) != pid { continue }
+            if !mitosis.host.Os.stop_handle(handle) && !mitosis.console.ready(handle, 0) { return false }
+            loop {
+                let now = mitosis.host.Os.micros()
+                if now >= deadline { return false }
+                if mitosis.console.ready(handle, ((deadline - now + 999) / 1000).to_i32()) { break }
+                if mitosis.host.Os.errno() != 4 { return false }
+            }
+            continue
+        }
+        // It may have ended by itself just now, which the next look will tell.
+        let _ = mitosis.host.Libc.kill(pid, 9)
+        let none: [u64; 1] = [0]
+        let _ = mitosis.host.Libc.poll(mut none, 0, 1)
+    }
+    remove("machines/$id")
+}
+
+/// Only for a locally created machine whose move has not been published.
+/// The keeper outlives the HTTP listener, including during a server restart.
+pub fn abandon(id: str) needs { std.sys.Fs, mitosis.host.Host } {
+    if !good_name(id) || id.len() != 12 || (std.sys.Fs.exists("machines/$id/private") ?? true) { return }
+    let _ = end(id)
+}
+
+/// What there is to say about a machine. One that outlived its time is forgotten here.
+priv fn look(id: str) -> Option<Seen> needs { std.sys.Fs, mitosis.host.Host } {
+    if !good_name(id) { return .None }
+    let m = read_json<mitosis.keeper.Meta>("machines/$id/meta.json")?
+    let state = "unresponsive"
+    let memory_bytes: u64 = 0
+    let held = false
+    let pid = keeper(id)
+    if pid != 0 {
+        if pid > 0 { memory_bytes = mitosis.host.Os.footprint(pid) }
+        if order(id, "look") is .Some(r) { if r.ok { memory_bytes = r.memory_bytes; held = r.text == "held"; state = if held { "running" } else { r.text } } }
+    } else {
+        state = "off"
+        if m.expires != 0 && mitosis.host.Libc.time(0) >= m.expires {
+            let _ = remove("machines/$id")
+            return .None
+        }
+    }
+    let gauge = mitosis.outside.open("machines/$id/gauge", .Reading) catch { _e => -1 }
+    let g = mitosis.pool.read_gauge(gauge)
+    if gauge >= 0 { let _ = mitosis.host.Libc.close(gauge) }
+    .Some(Seen { login: has_login(id), vcpu_count: m.vcpu_count, id: m.id, from: m.from, state, created: m.created, expires: m.expires, internet: m.internet, ports: m.ports, memory_bytes, memory_max_bytes: g[mitosis.machine.GAUGE_RAM], balloon_bytes: g[mitosis.machine.GAUGE_BALLOON], held })
+}
+
+priv fn names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let none: Vec<std.sys.DirEntry> = []
+    for e in std.sys.Fs.list(dir) catch { _e => none } { if good_name(e.name) { out.push(e.name.clone()) } }
+    out.sort()
+    out
+}
+
+/// Asks the agent something and leaves the connection open for the answer.
+priv fn ask(id: str, kind: u8, body: str) -> Option<i32> needs { mitosis.host.Host } {
+    let fd = mitosis.sock.reach_file("machines/$id/agent")?
+    if kind != 'h' { mitosis.sock.patient(fd, 10) }
+    let out = std.bytes.Bytes.new()
+    mitosis.wire.push(mut out, kind, std.bytes.of_str(body))
+    if mitosis.http.send(fd, out.view_of()) { return .Some(fd) }
+    let _ = mitosis.host.Libc.close(fd)
+    .None
+}
+
+priv fn greet(id: str) -> Option<i32> needs { mitosis.host.Host } {
+    let t: [u64; 2] = [0, 0]
+    let _ = mitosis.host.Libc.clock(0, mut t)
+    ask(id, 'h', std.json.encode(mitosis.wire.Hello { now_us: t[0] * 1_000_000 + t[1] / 1000 }))
+}
+
+/// Waits up to `ms` for the agent's answer to `greet`.
+priv fn greeted(fd: i32, ms: i32) -> bool needs { mitosis.host.Host } {
+    let word: [u8; 1] = [0]
+    let ok = mitosis.console.ready(fd, ms) && mitosis.host.Libc.read(fd, mut word) == 1 && word[0] == 'd'
+    let _ = mitosis.host.Libc.close(fd)
+    ok
+}
+
+/// Starts a keeper, which must not hold the client's connection open. Returns where it will say how it went, and the process.
+priv fn start(o: mitosis.keeper.Order, how: mitosis.keeper.Start, busy: [i32]) -> (i32, i32)
+    needs { std.tasks.Tasks, std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.console.Failure } {
+    let p: [i32; 2] = [0, 0]
+    if mitosis.host.Libc.pipe(mut p) != 0 { fail mitosis.console.Failure { text: "cannot make a pipe" } }
+    let pid = mitosis.host.Libc.fork()
+    if pid == 0 {
+        let _ = mitosis.host.Libc.close(p[0])
+        for fd in busy { let _ = mitosis.host.Libc.close(fd) }
+        mitosis.keeper.keep(o, how, p[1])
+    }
+    let _ = mitosis.host.Libc.close(p[1])
+    if pid < 0 {
+        let _ = mitosis.host.Libc.close(p[0])
+        fail mitosis.console.Failure { text: "cannot start a process" }
+    }
+    (p[0], pid)
+}
+
+priv const START_US: u64 = 30_000_000
+
+/// Waits until the machine can run, or ends its process at `deadline`.
+priv fn started(from: i32, pid: i32, id: str, deadline: u64) needs { mitosis.host.Host, std.sys.Fs } fails { mitosis.console.Failure } {
+    let buf: [u8; 512] = [0; 512]
+    let now = mitosis.host.Os.micros()
+    if !mitosis.console.ready(from, if now < deadline { ((deadline - now) / 1000).to_i32() } else { 0 }) {
+        let _ = mitosis.host.Libc.kill(pid, 9)
+        // The pipe closes with the process. It may have registered just before.
+        let _ = mitosis.console.ready(from, 2000)
+        let _ = mitosis.host.Libc.close(from)
+        if std.sys.Fs.exists("machines/$id") ?? false { let _ = end(id) }
+        std.sys.Fs.remove_tree("making/$id") catch { _e => () }
+        fail mitosis.console.Failure { text: "machine $id did not start within ${START_US / 1_000_000} seconds" }
+    }
+    let n = mitosis.host.Libc.read(from, mut buf)
+    let _ = mitosis.host.Libc.close(from)
+    let said = if n > 0 { std.text.from_utf8_lossy(buf[..n.to_u64()]) } else { "the machine's process died" }
+    if n == 0 { std.sys.Fs.remove_tree("making/$id") catch { _e => () } }
+    if said != "ok" { fail mitosis.console.Failure { text: said } }
+}
+
+priv fn make(c: Create, dir: str, client: i32, expires: u64, guard: i32) -> Machines
+    needs { std.tasks.Tasks, std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.http.Wrong } {
+    launch(c, dir, client, -1, -1, false, expires, guard)?
+}
+
+/// Makes `c.count` machines from the snapshot in `dir`. If one fails, the others are ended again.
+priv fn launch(c: Create, dir: str, client: i32, owner: i32, writer: i32, building: bool, expires: u64, guard: i32) -> Machines
+    needs { std.tasks.Tasks, std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.http.Wrong } {
+    if c.count == 0 || c.count > MOST { fail wrong(400, "count must be from 1 to $MOST") }
+    let held = mitosis.keeper.hold(dir, c.from) catch { e => fail failed(e) }
+    let c = c.clone()
+    let setup = std.json.encode(settled(mut c, setup_in(held.setup))?)
+    if owner >= 0 {
+        c.ports = .Some([])
+        c.ttl_s = .Some(BUILDING)
+        if building { c.internet = .Some(true) }
+    }
+    let ports = c.ports ?? []
+    let ttl_s = c.ttl_s ?? 0
+    for p in ports {
+        if p.guest == 0 || p.guest == mitosis.wire.PORT { fail wrong(400, "port ${p.guest} of a machine cannot be opened") }
+        if p.host != 0 && c.count > 1 { fail wrong(400, "several machines cannot share port ${p.host} of the host: leave it out to get a free one each") }
+    }
+    if ttl_s > LONGEST { fail wrong(400, "ttl_s can be a year at most") }
+    if (c.vcpu_count ?? held.frozen.count()) != held.frozen.count() {
+        let _ = mitosis.host.Libc.close(held.memory)
+        if held.disk >= 0 { let _ = mitosis.host.Libc.close(held.disk) }
+        fail wrong(400, "vcpu_count must match the snapshot")
+    }
+    let has = held.frozen.ram >> 20
+    if c.memory_mb != 0 && c.memory_mb != has { fail wrong(400, "${c.from} has $has MB of memory, and so have all machines made from it. Only \"base\" comes in other sizes") }
+    if c.balloon_mib is .Some(n) {
+        if !held.frozen.has_balloon || n > has { fail wrong(400, "balloon_mib needs a balloon and cannot exceed memory_mb") }
+    }
+    if c.wait_s > 86_400 { fail wrong(400, "wait_s can be a day at most") }
+    let (seat, launch) = mitosis.pool.room(c.count, c.count * mitosis.pool.PROMISE, c.wait_s) catch { e => fail wrong(503, e.text) }
+    // Once they are there, the pool sees them for itself.
+    defer { let _ = mitosis.host.Libc.close(launch); if seat >= 0 { let _ = mitosis.host.Libc.close(seat) } }
+    let how = mitosis.keeper.Start.Thaw { held }
+    let login = marked(dir)
+    let ids: Vec<str> = []
+    let pipes: Vec<i32> = []
+    let pids: Vec<i32> = []
+    let trouble = ""
+    for _i in 0..c.count {
+        let id = fresh()
+        let busy = pipes.clone()
+        busy.push(client)
+        if guard >= 0 { busy.push(guard) }
+        let now = mitosis.host.Libc.time(0)
+        if expires != 0 && expires <= now { trouble = "parent expired"; break }
+        let ttl = if expires != 0 && (ttl_s == 0 || ttl_s > expires - now) { expires - now } else { ttl_s }
+        if writer >= 0 { busy.push(writer) }
+        let o = mitosis.keeper.Order { balloon_mib: c.balloon_mib, launch, seat, pooled: seat >= 0, login, owner, id: id.clone(), from: c.from.clone(), ports: ports.clone(), internet: c.internet ?? false, ttl_s: ttl, now, setup: setup.clone() }
+        match try start(o, how, busy) {
+            .Ok((p, pid)) => {
+                pipes.push(p)
+                pids.push(pid)
+                ids.push(id)
+            }
+            .Err(e) => {
+                trouble = e.text
+                break
+            }
+        }
+    }
+    let up: Vec<str> = []
+    let latest = mitosis.host.Os.micros() + START_US
+    for i in 0..ids.len() {
+        match try started(pipes[i], pids[i], ids[i], latest) {
+            .Ok(_) => up.push(ids[i].clone())
+            .Err(e) => { trouble = e.text }
+        }
+    }
+    // All are greeted before any is waited for, so they wake side by side.
+    let calls: Vec<i32> = []
+    let deadline = mitosis.host.Os.micros() + 60_000_000
+    for id in up { calls.push(greet(id) ?? -1) }
+    for fd in calls {
+        let now = mitosis.host.Os.micros()
+        let ms = if now < deadline { ((deadline - now) / 1000).to_i32() } else { 0 }
+        if fd < 0 || !greeted(fd, ms) { trouble = "the machine does not answer" }
+    }
+    if trouble != "" {
+        for id in up { let _ = end(id) }
+        fail wrong(500, trouble)
+    }
+    let out: Vec<Seen> = []
+    for id in up { if look(id) is .Some(s) { out.push(s) } }
+    if out.len() != c.count {
+        for id in up { let _ = end(id) }
+        fail wrong(409, "machines were deleted, or their time ran out, while the others started")
+    }
+    Machines { machines: out }
+}
+
+priv fn known(id: str) -> str needs { std.sys.Fs } fails { mitosis.http.Wrong } {
+    if !good_name(id) || !(std.sys.Fs.exists("machines/$id/meta.json") ?? false) { fail wrong(404, "there is no machine $id") }
+    id.clone()
+}
+
+/// Fails if the machine cannot answer, rather than leave the client waiting.
+priv fn awake(id: str) needs { mitosis.host.Host } fails { mitosis.http.Wrong } {
+    let .Some(r) = order(id, "state") else { fail silent(id) }
+    if r.text == "paused" { fail wrong(409, "the machine is paused") }
+    if r.text == "held" { fail wrong(409, "the machine is held, because the memory pool is full: see /v1/pool") }
+}
+
+/// A full backing drive can fail a write after making the name visible.
+priv fn discard_snapshot(to: str) needs { std.sys.Fs, mitosis.host.Host } {
+    for attempt in 0..5 {
+        if (try std.sys.Fs.remove_tree(to)).is_ok() || !(std.sys.Fs.exists(to) ?? true) { return }
+        let none: [u64; 1] = [0]
+        let _ = mitosis.host.Libc.poll(mut none, 0, 20)
+    }
+}
+
+// A login must not race the check and capture of a machine on any route.
+priv fn login_guard(id: str) -> i32 needs { mitosis.host.Host } fails { mitosis.http.Wrong } {
+    let guard = mitosis.outside.open("machines/$id/login.lock", .Appending) catch { e => fail failed(e) }
+    if !mitosis.host.Os.claim(guard) {
+        let _ = mitosis.host.Libc.close(guard)
+        fail wrong(409, "login or copy in progress, retry")
+    }
+    guard
+}
+
+/// Freezes machine `id` into the folder `to`.
+priv fn capture(id: str, to: str, name: str, a: Snap) -> Snapshot
+    needs { std.sys.Fs, mitosis.host.Host } fails { mitosis.http.Wrong } {
+    let guard = login_guard(id)?
+    defer { let _ = mitosis.host.Libc.close(guard) }
+    if std.sys.Fs.exists("machines/$id/private") ?? true { fail wrong(409, "a private home cannot be copied") }
+    if name != "" { may_keep(id, a.keep_login)? }
+    let setup = remembered(setup_of(id), a)?
+    // A snapshot may take long, so first see that somebody is there to take it.
+    if order(id, "state") is .None { fail silent(id) }
+    let made = mitosis.outside.new_folder(to) catch { e => { discard_snapshot(to); fail failed(e) } }
+    if !made { fail wrong(409, "snapshot in progress") }
+    let complete = false
+    defer { if !complete { discard_snapshot(to) } }
+    let parent = if read_json<mitosis.keeper.Meta>("machines/$id/meta.json") is .Some(m) { m.from.clone() } else { "" }
+    let begun = mitosis.host.Os.micros()
+    let r = order(id, "snapshot${if a.full { "-full" } else if a.verify { "-verify" } else { "" }} $to${if a.durable { " durable" } else { "" }}") ?? mitosis.keeper.Reply { ok: false }
+    if !r.ok {
+        if r.text == "" { fail silent(id) }
+        fail wrong(500, r.text)
+    }
+    let s = Snapshot { login: has_login(id), id: name.clone(), machine: id.clone(), parent, created: mitosis.host.Libc.time(0), changed_bytes: r.changed_bytes, took_us: (mitosis.host.Os.micros() - begun) }
+    try {
+        mitosis.outside.save("$to/setup.json", std.bytes.of_str(std.json.encode(setup)))?
+        mitosis.outside.save("$to/meta.json", std.bytes.of_str(std.json.encode(s)))?
+        if a.durable {
+            mitosis.outside.flush("$to/setup.json")?
+            mitosis.outside.flush("$to/meta.json")?
+            mitosis.outside.flush(to)?
+        }
+    } catch { mitosis.console.Failure { text } => {
+        fail wrong(500, text)
+    } }
+    complete = true
+    s
+}
+
+priv fn snapshot(id: str, a: Snap) -> Snapshot needs { std.sys.Fs, mitosis.host.Host } fails { mitosis.http.Wrong } {
+    let name = if a.name == "" { fresh() } else { a.name.clone() }
+    if !good_name(name) { fail wrong(400, "a name has up to 40 letters, digits, dots, dashes and underscores") }
+    if reserved(name) { fail wrong(409, "base stays") }
+    publish_snapshot(id, name, a)?
+}
+
+priv fn publish_snapshot(id: str, name: str, a: Snap) -> Snapshot needs { std.sys.Fs, mitosis.host.Host } fails { mitosis.http.Wrong } {
+    let lock = changing(name)?
+    defer { let _ = mitosis.host.Libc.close(lock) }
+    if std.sys.Fs.exists("snapshots/$name") ?? false { fail wrong(409, "there is a snapshot $name already") }
+    let to = "making/${fresh()}"
+    let guard = mitosis.pool.draft() catch { e => fail failed(e) }
+    defer { let _ = mitosis.host.Libc.close(guard) }
+    let s = capture(id, to, name, a)?
+    let published = false
+    defer { if !published { discard_snapshot(to) } }
+    if !(mitosis.outside.rename(to, "snapshots/$name") catch { e => fail failed(e) }) {
+        fail wrong(409, "there is a snapshot $name already")
+    }
+    published = true
+    if a.durable {
+        // Its name, and that of the folder it is in.
+        try {
+            mitosis.outside.flush("snapshots")?
+            mitosis.outside.flush(".")?
+        } catch { mitosis.console.Failure { text } => {
+            let _ = remove("snapshots/$name")
+            fail wrong(500, text)
+        } }
+    }
+    listed(name) ?? s
+}
+
+/// How much of `b` can become text without cutting a character in two.
+pub fn whole(b: [u8]) -> u64 {
+    let n = b.len()
+    for back in 1..=std.num.min(n, 3) {
+        let c = b[n - back]
+        if c & 0xc0 == 0x80 { continue }
+        let need: u64 = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else if c >= 0xc0 { 2 } else { 1 }
+        return if need > back { n - back } else { n }
+    }
+    n
+}
+
+priv fn part(kind: u8, text: str) -> str {
+    let p = if kind == 'o' { Part { stdout: text.clone() } } else { Part { stderr: text.clone() } }
+    "${std.json.encode(p)}\n"
+}
+
+/// Runs a program in the machine. Its end, or the client's, ends this.
+priv fn exec(client: i32, id: str, a: Run) needs { std.sys.Fs, mitosis.host.Host } fails { mitosis.http.Wrong } {
+    let own = setup_of(id)
+    let e = mitosis.wire.Exec { cmd: a.cmd.clone(), env: merged(own.env, a.env), cwd: if a.cwd == "" { own.cwd.clone() } else { a.cwd.clone() }, timeout_ms: a.timeout_ms }
+    let text = std.json.encode(e)
+    if text.len() > mitosis.wire.MOST { fail wrong(413, "the command is too long") }
+    let .Some(fd) = ask(id, 'x', text) else { fail silent(id) }
+    defer { let _ = mitosis.host.Libc.close(fd) }
+    let feed = std.bytes.Bytes.new()
+    let input = std.bytes.of_str(a.stdin)
+    let at: u64 = 0
+    while at < input.len() {
+        let n = std.num.min(input.len() - at, 65536)
+        mitosis.wire.push(mut feed, 'i', input[at..at + n])
+        at += n
+    }
+    mitosis.wire.push(mut feed, 'z', [])
+    let fed: u64 = 0
+    let box = mitosis.wire.Inbox.new()
+    let kept = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    let limit = std.num.min(OUTPUT, a.output_bytes)
+    let truncated = false
+    let begun = false
+    let buf: [u8; 65536] = [0; 65536]
+    while true {
+        while box.next() is .Some(f) {
+            match f.kind {
+                'o' | 'e' => {
+                    let i: u64 = if f.kind == 'o' { 0 } else { 1 }
+                    kept[i].push_bytes(f.body)
+                    if a.stream {
+                        if !begun && !mitosis.http.begin(client, "application/x-ndjson") { return }
+                        begun = true
+                        let n = whole(kept[i].view_of())
+                        if n > 0 {
+                            let ready = std.text.from_utf8_lossy(kept[i].view_of()[..n])
+                            let rest = std.slice.to_vec(kept[i].view_of()[n..])
+                            kept[i].clear()
+                            kept[i].push_bytes(rest)
+                            if !mitosis.http.chunk(client, std.bytes.of_str(part(f.kind, ready))) { return }
+                        }
+                    } else if kept[i].len() > limit {
+                        kept[i].resize(limit, 0)
+                        truncated = true
+                    }
+                }
+                'x' => {
+                    let x = std.json.decode_bytes<mitosis.wire.Exit>(f.body) catch { _e => { if begun { return }; fail wrong(500, "the agent makes no sense") } }
+                    let stdout = std.text.from_utf8_lossy(kept[0].view_of())
+                    let stderr = std.text.from_utf8_lossy(kept[1].view_of())
+                    if !a.stream {
+                        mitosis.http.answer(client, 200, std.json.encode(Ran { exit_code: x.code, signal: x.signal, timed_out: x.timed_out, stdout, stderr, truncated }))
+                        return
+                    }
+                    if !begun { let _ = mitosis.http.begin(client, "application/x-ndjson") }
+                    if stdout != "" { let _ = mitosis.http.chunk(client, std.bytes.of_str(part('o', stdout))) }
+                    if stderr != "" { let _ = mitosis.http.chunk(client, std.bytes.of_str(part('e', stderr))) }
+                    let last = std.json.encode(Last { exit_code: x.code, signal: x.signal, timed_out: x.timed_out })
+                    let _ = mitosis.http.chunk(client, std.bytes.of_str("$last\n"))
+                    let _ = mitosis.http.chunk(client, [])
+                    return
+                }
+                _ => { if begun { return }; fail wrong(400, std.text.from_utf8_lossy(f.body)) }
+            }
+        }
+        let more = fed < feed.len()
+        let fds: [u64; 2] = [fd.to_u64() | ((if more { 5 } else { 1 }) << 32), client.to_u64() | (1 << 32)]
+        // A program may leave its input unread for as long as it likes, but a frame that has begun must go on.
+        if box.broken || mitosis.host.Libc.poll(mut fds, 2, if box.partial() { 10_000 } else { -1 }) <= 0 {
+            if begun { return }
+            fail wrong(500, "the agent stopped answering")
+        }
+        if fds[1] >> 48 != 0 {
+            // It has nothing left to say, so this is its end.
+            if mitosis.host.Libc.read(client, mut buf) <= 0 { return }
+        }
+        if fds[0] >> 48 & 4 != 0 && more {
+            let n = mitosis.host.Libc.write(fd, feed.view_of()[fed..std.num.min(feed.len(), fed + 4096)])
+            fed = if n > 0 { fed + n.to_u64() } else { feed.len() }
+        }
+        if fds[0] >> 48 & ~4 != 0 {
+            let n = mitosis.host.Libc.read(fd, mut buf)
+            if n <= 0 {
+                if begun { return }
+                fail wrong(500, "the machine stopped before the program did")
+            }
+            box.add(buf[..n.to_u64()])
+        }
+    }
+}
+
+/// The agent's next frame.
+priv fn hear(fd: i32, mut box: mitosis.wire.Inbox) -> mitosis.wire.Frame needs { mitosis.host.Host } fails { mitosis.http.Wrong } {
+    file_reply(-1, fd, mut box)?
+}
+
+priv fn file_reply(client: i32, fd: i32, mut box: mitosis.wire.Inbox) -> mitosis.wire.Frame needs { mitosis.host.Host } fails { mitosis.http.Wrong } {
+    let buf: [u8; 65536] = [0; 65536]
+    let deadline = mitosis.host.Os.micros() + 10_000_000
+    while true {
+        if box.next() is .Some(f) {
+            if f.kind == 'f' { fail wrong(400, std.text.from_utf8_lossy(f.body)) }
+            return f
+        }
+        let fds: [u64; 2] = [fd.to_u64() | (1 << 32), if client < 0 { 0xffff_ffff } else { client.to_u64() | (1 << 32) }]
+        let now = mitosis.host.Os.micros()
+        if box.broken || now >= deadline || mitosis.host.Libc.poll(mut fds, 2, ((deadline - now) / 1000).to_i32()) <= 0 { break }
+        if fds[1] >> 48 != 0 && mitosis.host.Libc.read(client, mut buf) <= 0 { break }
+        if fds[0] >> 48 == 0 { continue }
+        let n = mitosis.host.Libc.read(fd, mut buf)
+        if n <= 0 { break }
+        box.add(buf[..n.to_u64()])
+    }
+    fail wrong(500, "the machine stopped")
+}
+
+priv fn get_file(client: i32, id: str, path: str) needs { mitosis.host.Host } fails { mitosis.http.Wrong } {
+    let .Some(fd) = ask(id, 'r', std.json.encode(mitosis.wire.File { path: path.clone(), mode: 0 })) else { fail silent(id) }
+    defer { let _ = mitosis.host.Libc.close(fd) }
+    let box = mitosis.wire.Inbox.new()
+    let f = file_reply(client, fd, mut box)?
+    if f.kind != 'o' && f.kind != 'd' { fail wrong(500, "bad file reply") }
+    if !mitosis.http.begin(client, "application/octet-stream") { return }
+    while f.kind == 'o' {
+        if f.body.len() == 0 { return }
+        if !mitosis.http.chunk(client, f.body) { return }
+        // The answer has begun, so an error can only cut it short.
+        f = file_reply(client, fd, mut box) catch { _e => return }
+    }
+    if f.kind == 'd' { let _ = mitosis.http.chunk(client, []) }
+}
+
+priv fn put_file(client: i32, id: str, path: str, mode: u64, mut r: mitosis.http.Request) needs { mitosis.host.Host } fails { mitosis.http.Wrong } {
+    let .Some(fd) = ask(id, 'w', std.json.encode(mitosis.wire.File { path: path.clone(), mode })) else { fail silent(id) }
+    defer { let _ = mitosis.host.Libc.close(fd) }
+    let box = mitosis.wire.Inbox.new()
+    r.watch = fd
+    let finished = false
+    while true {
+        let .Some(piece) = r.more(client) else {
+            if mitosis.console.ready(fd, 0) { break }
+            fail wrong(400, "incomplete upload")
+        }
+        let out = std.bytes.Bytes.new()
+        mitosis.wire.push(mut out, if piece.len() > 0 { 'i' } else { 'z' }, piece)
+        // If the agent gave up, it has said why.
+        if !mitosis.http.send(fd, out.view_of()) { break }
+        finished = piece.len() == 0
+        if finished || mitosis.console.ready(fd, 0) { break }
+    }
+    let reply = file_reply(client, fd, mut box)?
+    if !finished { fail wrong(400, "incomplete upload") }
+    if reply.kind != 'd' { fail wrong(500, "bad file reply") }
+}
+
+/// Carries out one request.
+priv fn route(client: i32, mut r: mitosis.http.Request)
+    needs { std.tasks.Tasks, std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.http.Wrong } {
+    let p = r.path.clone()
+    let n = p.len()
+    if n < 2 || p[0] != "v1" { fail wrong(404, "there is nothing here") }
+    let get = r.method == "GET"
+    let post = r.method == "POST"
+    let delete = r.method == "DELETE"
+    if n == 2 && p[1] == "health" && get {
+        mitosis.http.answer(client, 200, std.json.encode(Health { ok: true, machines: names("machines").len() }))
+        return
+    }
+    if n == 2 && p[1] == "machines" && get {
+        let all: Vec<Seen> = []
+        for id in names("machines") { if look(id) is .Some(s) { all.push(s) } }
+        mitosis.http.answer(client, 200, std.json.encode(Machines { machines: all }))
+        return
+    }
+    if n == 2 && p[1] == "machines" && post {
+        let c = asked<Create>(client, mut r)?
+        let reservation = reserve(c.mcp, false, c.count, c.ttl_s ?? 0)?
+        defer { if reservation >= 0 { let _ = mitosis.host.Libc.close(reservation) } }
+        let dir = "snapshots/${c.from}"
+        if c.from == "base" && c.memory_mb != 0 {
+            if c.wait_s > 86_400 { fail wrong(400, "wait_s can be a day at most") }
+            let name = sized(c.memory_mb, client, c.wait_s)?
+            if name != "base" { dir = "sizes/$name" }
+        }
+        if !good_name(c.from) || !(std.sys.Fs.exists("$dir/state") ?? false) { fail wrong(404, "there is no snapshot ${c.from}") }
+        mitosis.http.answer(client, 201, std.json.encode(make(c, dir, client, 0, -1)?))
+        return
+    }
+    if n == 2 && p[1] == "pool" && get {
+        let .Some(s) = mitosis.pool.status() else { fail wrong(404, "there is no pool: start the server with --memory") }
+        mitosis.http.answer(client, 200, s)
+        return
+    }
+    if n == 2 && p[1] == "snapshots" && get {
+        let all: Vec<Snapshot> = []
+        for id in names("snapshots") { if listed(id) is .Some(s) { all.push(s) } }
+        mitosis.http.answer(client, 200, std.json.encode(Snapshots { snapshots: all }))
+        return
+    }
+    if n == 3 && p[1] == "snapshots" && (get || delete) {
+        if delete && reserved(p[2]) { fail wrong(409, "base stays") }
+        let .Some(s) = listed(if good_name(p[2]) { p[2].clone() } else { "." }) else { fail wrong(404, "there is no snapshot ${p[2]}") }
+        if get {
+            mitosis.http.answer(client, 200, std.json.encode(s))
+            return
+        }
+        delete_snapshot(p[2])?
+        mitosis.http.answer(client, 204, "")
+        return
+    }
+    if n == 2 && p[1] == "build" && post { let parent = r.query.lookup("from") ?? ""
+        let again = r.query.lookup("replace") == .Some("true")
+        return build(client, recipe(asked<std.json.Value>(client, mut r)?)?, parent, again)? }
+    if n < 3 || p[1] != "machines" { fail wrong(404, "there is nothing here") }
+    let id = known(p[2])?
+    if n == 3 && get {
+        let .Some(s) = look(id) else { fail wrong(404, "there is no machine $id") }
+        mitosis.http.answer(client, 200, std.json.encode(s))
+        return
+    }
+    if n == 3 && delete {
+        if !end(id) { fail wrong(500, "cannot confirm that the machine ended and remove its folder") }
+        mitosis.http.answer(client, 204, "")
+        return
+    }
+    if n != 4 { fail wrong(404, "there is nothing here") }
+    let path = seen_from(id, r.query.lookup("path") ?? "")
+    match (r.method.clone(), p[3].clone()) {
+        ("POST", "exec") => {
+            let a = asked<Run>(client, mut r)?
+            awake(id)?
+            exec(client, id, a)?
+        }
+        ("POST", "pause") | ("POST", "resume") => {
+            let .Some(now) = order(id, p[3]) else { fail silent(id) }
+            // Its clock may be behind by as long as it slept.
+            if p[3] == "resume" && now.text != "held" {
+                let fd = greet(id) ?? -1
+                if fd < 0 || !greeted(fd, 10_000) { fail wrong(500, "the machine runs again, but its clock could not be set") }
+            }
+            let .Some(s) = look(id) else { fail wrong(404, "there is no machine $id") }
+            mitosis.http.answer(client, 200, std.json.encode(s))
+        }
+        ("POST", "snapshot") => {
+            let a = asked<Snap>(client, mut r)?
+            let reservation = reserve(a.mcp, true, 0, 0)?
+            defer { if reservation >= 0 { let _ = mitosis.host.Libc.close(reservation) } }
+            mitosis.http.answer(client, 201, std.json.encode(snapshot(id, a)?))
+        }
+        ("POST", "fork") => {
+            let c = asked<Create>(client, mut r)?
+            let reservation = reserve(c.mcp, false, c.count, c.ttl_s ?? 0)?
+            defer { if reservation >= 0 { let _ = mitosis.host.Libc.close(reservation) } }
+            let .Some(parent) = read_json<mitosis.keeper.Meta>("machines/$id/meta.json") else { fail wrong(404, "parent missing") }
+            // The snapshot in between is gone as soon as the copies have it open.
+            let dir = "making/${fresh()}"
+            let guard = mitosis.pool.draft() catch { e => fail failed(e) }
+            defer { let _ = mitosis.host.Libc.close(guard) }
+            let _ = capture(id, dir, "", Snap { durable: c.durable })?
+            c.from = id.clone()
+            let made = try make(c, dir, client, parent.expires, guard)
+            discard_snapshot(dir)
+            mitosis.http.answer(client, 201, std.json.encode(made?))
+        }
+        ("GET", "console") => {
+            let text = std.sys.Fs.read("machines/$id/console") catch { _e => fail wrong(404, "there is no console") }
+            if mitosis.http.begin(client, "text/plain") && (text.len() == 0 || mitosis.http.chunk(client, text)) { let _ = mitosis.http.chunk(client, []) }
+        }
+        ("GET", "files") if path != "" => {
+            awake(id)?
+            get_file(client, id, path)?
+        }
+        ("PUT", "files") if path != "" => {
+            awake(id)?
+            put_file(client, id, path, std.num.parse_u64_radix(r.query.lookup("mode") ?? "644", 8) catch { _e => fail wrong(400, "bad mode") }, mut r)?
+            mitosis.http.answer(client, 204, "")
+        }
+        ("PUT", "login") => {
+            let guard = login_guard(id)?
+            defer { let _ = mitosis.host.Libc.close(guard) }
+            awake(id)?
+            if r.query.contains("private") {
+                mitosis.outside.save("machines/$id/private", []) catch { e => fail failed(e) }
+            }
+            mark(id)?
+            put_file(client, id, if r.query.contains("more") { MORE } else { LOGIN }, 0o600, mut r)?
+            mitosis.http.answer(client, 204, "")
+        }
+        (_, "files") if path == "" => fail wrong(400, "say which file with ?path=")
+        _ => fail wrong(404, "there is nothing here")
+    }
+}
+
+/// The whole life of the process that handles one connection.
+priv fn handle(client: i32, token: str)
+    needs { std.tasks.Tasks, std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } {
+    mitosis.sock.patient(client, 60)
+    try {
+        let .Some(r) = mitosis.http.read(client)? else { return }
+        if token != "" && !std.crypto.ct_eq(std.bytes.of_str(r.token), std.bytes.of_str(token)) { fail wrong(401, "send the token: Authorization: Bearer TOKEN") }
+        route(client, mut r)?
+        mitosis.http.part(client, 0)
+    } catch { mitosis.http.Wrong { status, text } => {
+        mitosis.http.answer(client, status, std.json.encode(Bad { error: text }))
+        mitosis.http.part(client, 1000)
+    } }
+}
+
+/// Boots the first snapshot, which all machines come from.
+pub fn found(image: mitosis.machine.Boot, disk: str, prompt: str)
+    needs { std.tasks.Tasks, std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.console.Failure } {
+    let guard = mitosis.pool.draft()?
+    defer { let _ = mitosis.host.Libc.close(guard) }
+    let gate = mitosis.pool.share("launch.lock")?
+    defer { let _ = mitosis.host.Libc.close(gate) }
+    found_as(image, disk, prompt, "base", [guard], gate, -1)?
+}
+
+/// The same under another name. `busy` is what the machine's process must not hold open.
+fn found_as(image: mitosis.machine.Boot, disk: str, prompt: str, name: str, busy: [i32], launch: i32, seat: i32)
+    needs { std.tasks.Tasks, std.sys.Fs, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.console.Failure } {
+    let id = fresh()
+    let o = mitosis.keeper.Order { id: id.clone(), from: "", setup: "{}", launch, seat, ports: [], internet: false, ttl_s: 0, now: mitosis.host.Libc.time(0) }
+    let (from, pid) = start(o, .Boot { image: image.clone(), disk: disk.clone(), prompt: prompt.clone() }, busy)?
+    started(from, pid, id, mitosis.host.Os.micros() + START_US)?
+    let up = false
+    for _i in 0..200u64 {
+        if greet(id) is .Some(fd) { up = greeted(fd, 1000) }
+        if up { break }
+        let none: [u64; 1] = [0]
+        let _ = mitosis.host.Libc.poll(mut none, 0, 50)
+    }
+    let trouble = "the guest has no agent: build it with guest/build.sh"
+    if up {
+        trouble = try {
+            if name == "base" { let _ = publish_snapshot(id, "base", Snap {})? } else {
+                let draft = "making/${fresh()}"
+                let _ = capture(id, draft, name, Snap {})?
+                if !(mitosis.outside.rename(draft, "sizes/$name") catch { e => fail failed(e) }) { let _ = remove(draft) }
+            }
+            ""
+        } catch { mitosis.http.Wrong { text, .. } => text }
+    }
+    let _ = end(id)
+    if trouble != "" { fail mitosis.console.Failure { text: trouble } }
+}
+
+/// Makes `dir` the current folder, and a place for machines.
+pub fn settle(dir: str) needs { std.sys.Fs, mitosis.host.Host } fails { mitosis.console.Failure } {
+    // Whatever is made from here on is for this user only.
+    let _ = mitosis.host.Libc.umask(0o077)
+    if !(std.sys.Fs.exists(dir) ?? false) { mitosis.outside.folder(dir)? }
+    mitosis.outside.enter(dir)?
+    let lock = mitosis.outside.open("server.lock", .Appending)?
+    if !mitosis.host.Os.claim(lock) { fail mitosis.console.Failure { text: "a server is using $dir already" } }
+    if mitosis.sock.connect_file("api.sock") is .Some(_) { fail mitosis.console.Failure { text: "a server is using $dir already" } }
+    let gate = mitosis.outside.open("launch.lock", .Appending)?
+    defer { let _ = mitosis.host.Libc.close(gate) }
+    let drafts = mitosis.outside.open("draft.lock", .Appending)?
+    defer { let _ = mitosis.host.Libc.close(drafts) }
+    if mitosis.host.Libc.flock(drafts, 6) == 0 && mitosis.host.Libc.flock(gate, 6) == 0 && (std.sys.Fs.exists("making") ?? false) { std.sys.Fs.remove_tree("making") catch { _e => () } }
+    for d in ["machines", "snapshots", "making", "sizes", "locks"] { if !(std.sys.Fs.exists(d) ?? false) { mitosis.outside.folder(d)? } }
+}
+
+/// Raise only this process's soft open-file limit, never the administrator's hard limit.
+priv fn file_limit() -> str needs { mitosis.host.Host } {
+    let kind: i32 = if mitosis.host.Os.numbers().child_signal == 20 { 8 } else { 7 }
+    let limits: [u64; 2] = [0, 0]
+    if mitosis.host.Libc.get_limit(kind, mut limits) != 0 { return "cannot read the open-file limit" }
+    let hard = limits[1]
+    if limits[0] < hard && mitosis.host.Libc.set_limit(kind, [hard, hard]) != 0 {
+        return "cannot raise the open-file limit from ${limits[0]} to $hard (errno ${mitosis.host.Os.errno()})"
+    }
+    if hard < REQUESTS + 16 { return "open-file limit $hard is low for $REQUESTS concurrent requests. Raise the hard limit before starting the server" }
+    ""
+}
+
+/// Serves for ever: on api.sock, and on 127.0.0.1 if `port` is not 0, and E2B's clients if `e2b` is not (see e2b.blood).
+pub fn serve(port: u16, e2b: u16, budget: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, mitosis.host.Cpu, mitosis.host.Host, std.Unsafe } fails { mitosis.console.Failure } {
+    let warning = file_limit()
+    mitosis.outside.unlink("api.sock")?
+    let .Some(file) = mitosis.sock.listen_file("api.sock") else { fail mitosis.console.Failure { text: "cannot listen on api.sock" } }
+    let tcp: i32 = -1
+    let token = ""
+    let guests: i32 = -1
+    if port != 0 || e2b != 0 {
+        token = std.sys.Fs.read_text("token") catch { _e => "" }
+        if token.trim().len() < 32 {
+            token = digits(32)
+            mitosis.outside.unlink("token")?
+            mitosis.outside.save("token", std.bytes.of_str(token))?
+        }
+        token = token.trim().clone()
+    }
+    if port != 0 {
+        let .Some(fd) = mitosis.sock.listen(port) else { fail mitosis.console.Failure { text: "port $port is taken" } }
+        tcp = fd
+    }
+    if e2b != 0 {
+        let .Some(fd) = mitosis.sock.listen(e2b) else { fail mitosis.console.Failure { text: "port $e2b is taken" } }
+        guests = fd
+    }
+    let _ = mitosis.host.Libc.signal(mitosis.host.Os.numbers().child_signal, 0)
+    // The system has a limit too, which the machines need their share of.
+    let limit = mitosis.host.Libc.sysconf(if mitosis.host.Os.numbers().child_signal == 20 { 2 } else { 1 })
+    let most = if limit > 0 { std.num.min(REQUESTS, limit.to_u64() / 2) } else { REQUESTS }
+    let listeners = [file, tcp, guests]
+    let warden = mitosis.pool.begin(budget, listeners, true)?
+    let active: Vec<i32> = []
+    let status: [i32; 1] = [0]
+    // Writing to a client that left is an error like any other.
+    let _ = mitosis.host.Libc.signal(13, 1)
+    std.sys.Stdio.eprintln("serving on api.sock${if port == 0 { "" } else { " and 127.0.0.1:$port, whose token is in the file token" }}${if e2b == 0 { "" } else { ", and E2B's clients on 127.0.0.1:$e2b, whose API key is in the file token" }}")
+    if warning != "" { std.sys.Stdio.eprintln("mitosis: $warning") }
+    while true {
+        let fds: [u64; 3] = [file.to_u64() | (1 << 32), (if tcp < 0 { 0xffff_ffff } else { tcp.to_u64() }) | (1 << 32), (if guests < 0 { 0xffff_ffff } else { guests.to_u64() }) | (1 << 32)]
+        let _ = mitosis.host.Libc.poll(mut fds, 3, if budget != 0 { 100 } else if active.len() == 0 { -1 } else { 500 })
+        while true {
+            let done = mitosis.host.Libc.reap(-1, mut status, 1)
+            if done <= 0 { break }
+            if status[0] != 0 { std.sys.Fs.remove_tree("making/build-$done") catch { _e => () } }
+            if done == warden { warden = -1 }
+            // The first keeper may exit here too.
+            for i in 0..active.len() { if active[i] == done { let _ = try active.swap_remove(i); break } }
+        }
+        if budget != 0 && warden < 0 {
+            warden = mitosis.pool.begin(budget, listeners, false) catch { _e => -1 }
+        }
+        for (fd, secret, event) in [(file, "", fds[0]), (tcp, token.clone(), fds[1]), (guests, token.clone(), fds[2])] {
+            if event >> 48 == 0 { continue }
+            let .Some(client) = mitosis.sock.accept(fd) else { continue }
+            let pid = if active.len() >= most { -1 } else { mitosis.host.Libc.fork() }
+            if pid < 0 {
+                // Whatever has arrived is read, but never waited for, or the answer would be lost with the connection.
+                let ignored: [u8; 65536] = [0; 65536]
+                let _ = mitosis.host.Libc.read(client, mut ignored)
+                let text = "the server handles ${active.len()} requests already"
+                mitosis.http.answer(client, 503, if fd == guests { std.json.encode(Complaint { code: 503, message: text }) } else { std.json.encode(Bad { error: text }) })
+                let _ = mitosis.host.Libc.shutdown(client, 1)
+            }
+            if pid > 0 { active.push(pid) }
+            if pid == 0 {
+                let _ = mitosis.host.Libc.signal(mitosis.host.Os.numbers().child_signal, 1)
+                let _ = mitosis.host.Libc.close(file)
+                if tcp >= 0 { let _ = mitosis.host.Libc.close(tcp) }
+                if guests >= 0 { let _ = mitosis.host.Libc.close(guests) }
+                if fd == guests { attend_e2b(client, Site { token: secret.clone(), port: e2b }) } else { handle(client, secret) }
+                mitosis.host.Libc.exit(0)
+            }
+            let _ = mitosis.host.Libc.close(client)
+        }
+    }
+}
+
+test "names cannot leave their folder" {
+    for bad in ["", ".", "..", "a/b", ".x", "a b", "é", "a\0b"] { assert !good_name(bad) }
+    assert good_name("node-22.1_x")
+}
+
+test "characters are never cut in two" {
+    assert whole(b"abc") == 3 && whole([0x61, 0xc3]) == 1 && whole([0xc3, 0xa9]) == 2
+    assert whole([0xe2, 0x82]) == 0 && whole([0x61, 0xf0, 0x9f, 0x98]) == 1 && whole([0xf0, 0x9f, 0x98, 0x80]) == 4
+    // What was never text goes out as it is.
+    assert whole([0x80, 0x80, 0x80, 0x80]) == 4
+}

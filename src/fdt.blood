@@ -1,0 +1,102 @@
+/// Flattened device tree: how an ARM kernel learns what hardware it has.
+namespace mitosis.fdt
+
+const MAGIC: u32 = 0xd00d_feed
+const BEGIN_NODE: u32 = 1
+const END_NODE: u32 = 2
+const PROP: u32 = 3
+const END: u32 = 9
+const HEADER: u64 = 40
+
+pub struct Tree {
+    priv body: std.bytes.Bytes
+    priv names: std.bytes.Bytes
+    priv seen: Map<str, u32>
+}
+
+pub fn Tree.new() -> Tree {
+    Tree { body: std.bytes.Bytes.new(), names: std.bytes.Bytes.new(), seen: Map.new() }
+}
+
+priv fn pad4(mut b: std.bytes.Bytes) {
+    while b.len() % 4 != 0 { b.push_byte(0) }
+}
+
+pub fn Tree.begin(mut t: Tree, name: str) {
+    t.body.push_u32_be(BEGIN_NODE)
+    t.body.push_str(name)
+    t.body.push_byte(0)
+    pad4(mut t.body)
+}
+
+pub fn Tree.end(mut t: Tree) { t.body.push_u32_be(END_NODE) }
+
+pub fn Tree.bytes(mut t: Tree, name: str, value: [u8]) {
+    let at = match t.seen.lookup(name) {
+        .Some(known) => known
+        .None => {
+            let fresh = t.names.len().to_u32()
+            t.names.push_str(name)
+            t.names.push_byte(0)
+            t.seen.insert(name.clone(), fresh)
+            fresh
+        }
+    }
+    t.body.push_u32_be(PROP)
+    t.body.push_u32_be(value.len().to_u32())
+    t.body.push_u32_be(at)
+    t.body.push_bytes(value)
+    pad4(mut t.body)
+}
+
+pub fn Tree.flag(mut t: Tree, name: str) {
+    let none: Vec<u8> = []
+    t.bytes(name, none)
+}
+
+pub fn Tree.cells(mut t: Tree, name: str, cells: [u32]) {
+    let b = std.bytes.Bytes.new()
+    for c in cells { b.push_u32_be(c) }
+    t.bytes(name, b.view_of())
+}
+
+/// Addresses and sizes: two cells each.
+pub fn Tree.wide(mut t: Tree, name: str, values: [u64]) {
+    let b = std.bytes.Bytes.new()
+    for x in values { b.push_u64_be(x) }
+    t.bytes(name, b.view_of())
+}
+
+/// One string, or a list of them.
+pub fn Tree.text(mut t: Tree, name: str, values: [str]) {
+    let b = std.bytes.Bytes.new()
+    for s in values {
+        b.push_str(s)
+        b.push_byte(0)
+    }
+    t.bytes(name, b.view_of())
+}
+
+pub fn Tree.finish(move t: Tree) -> Vec<u8> {
+    t.body.push_u32_be(END)
+    let reserve = HEADER
+    let body = reserve + 16
+    let names = body + t.body.len()
+    let total = names + t.names.len()
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(MAGIC)
+    out.push_u32_be(total.to_u32())
+    out.push_u32_be(body.to_u32())
+    out.push_u32_be(names.to_u32())
+    out.push_u32_be(reserve.to_u32())
+    out.push_u32_be(17)
+    out.push_u32_be(16)
+    out.push_u32_be(0)
+    out.push_u32_be(t.names.len().to_u32())
+    out.push_u32_be(t.body.len().to_u32())
+    out.push_u64_be(0)
+    out.push_u64_be(0)
+    out.push_bytes(t.body.view_of())
+    out.push_bytes(t.names.view_of())
+    out.into_vec()
+}

@@ -1,0 +1,50 @@
+namespace mitosis.machine
+
+const RNG: u64 = 0x0c30_0000
+const RNG_SPI: u32 = 16
+
+pub fn entropy() -> mitosis.virtio.Device { mitosis.virtio.Device.new(4, 0, 0, 1, []) }
+
+fn random_bytes(mut d: mitosis.virtio.Device, ram: mitosis.virtio.Ram) needs { mitosis.host.Host, std.Unsafe } {
+    try {
+        let buf: [u8; 4096] = [0; 4096]
+        let any = false
+        d.pending = d.queues[0].waiting(ram)?
+        while d.pending > 0 {
+            let c = d.queues[0].take_waiting(ram)?
+            let count: u64 = 0
+            for p in c.parts {
+                if !p.write { fail mitosis.virtio.Broken { why: 40 } }
+                count += p.len
+            }
+            count = rng_bytes(count)
+            let left = count
+            let blocked = d.limit.blocked
+            if !d.limit.take(count) { if !blocked { d.stats.inc("entropy_rate_limiter_throttled") }; d.queues[0].untake(1); break }
+            for p in c.parts {
+                let at: u64 = 0
+                while at < p.len && left > 0 {
+                    let k = std.num.min(p.len - at, std.num.min(left, 4096))
+                    mitosis.host.Os.random(mut buf[..k])
+                    let _ = mitosis.host.Libc.copy_in(p.host + at, buf[..k], k)
+                    left -= k
+                    at += k
+                }
+            }
+            if blocked { d.stats.inc("rate_limiter_event_count") }
+            d.stats.add("entropy_bytes", count)
+            d.queues[0].give(ram, c.head, count)
+            any = true
+            d.pending -= 1
+        }
+        if any && d.queues[0].publish(ram) { d.interrupt = d.interrupt | 1 }
+    } catch { mitosis.virtio.Broken { why } => { let _ = why; d.stats.inc("entropy_event_fails"); d.fail_guest() } }
+}
+
+priv fn rng_bytes(n: u64) -> u64 { std.num.min(n, 65536) }
+test "entropy completes a bounded prefix" {
+    assert rng_bytes(65535) == 65535
+    assert rng_bytes(65536) == 65536
+    assert rng_bytes(65537) == 65536
+}
+

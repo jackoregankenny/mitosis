@@ -1,0 +1,60 @@
+namespace mitosis.mcp
+
+/// Only pass complete display commands. Never forward a partial escape.
+priv struct Screen {
+    state: u8 = 0
+    seq: std.bytes.Bytes
+    tail: Vec<u8> = []
+}
+
+priv fn display(mut t: Screen, data: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(t.tail)
+    b.push_bytes(data)
+    let n = mitosis.serve.whole(b.view_of())
+    t.tail = std.slice.to_vec(b.view_of()[n..])
+    let clean = std.text.from_utf8_lossy(b.view_of()[..n])
+    let out = std.bytes.Bytes.new()
+    let lead = false
+    for c in std.bytes.of_str(clean) {
+        if lead {
+            lead = false
+            if c < 160 { continue }
+            if t.state == 0 { out.push_byte(194) }
+        }
+        if c == 194 { lead = true; continue }
+        if t.state == 3 || t.state == 4 {
+            if c == 7 || (t.state == 4 && c == 92) { t.state = 0 }
+            else { t.state = if c == 27 { 4 } else { 3 } }
+            continue
+        }
+        if c == 27 { t.state = 1; t.seq.clear(); continue }
+        if t.state == 0 {
+            if (c >= 32 && c != 127) || c == 8 || c == 9 || c == 10 || c == 13 { out.push_byte(c) }
+        } else if t.state == 1 {
+            match c {
+                '[' => { t.state = 2 }
+                ']' | 'P' | '_' | '^' | 'X' => { t.state = 3 }
+                '7' | '8' | 'D' | 'E' | 'M' | '=' | '>' => { out.push_byte(27); out.push_byte(c); t.state = 0 }
+                '(' | ')' => { t.state = 5; t.seq.push_byte(c) }
+                _ => { t.state = 0 }
+            }
+        } else if t.state == 5 {
+            if c == 'B' || c == '0' { out.push_byte(27); out.push_bytes(t.seq.view_of()); out.push_byte(c) }
+            t.state = 0
+        } else if c >= 64 && c <= 126 {
+            let allow = false
+            for x in b"@ABCDEFGHJKLMPSTXZabdefghlmrsu`" { if c == x { allow = true } }
+            if allow && t.state == 2 {
+                out.push_byte(27)
+                out.push_byte('[')
+                out.push_bytes(t.seq.view_of())
+                out.push_byte(c)
+            }
+            t.state = 0
+        } else if t.seq.len() < 128 && ((c >= '0' && c <= '9') || c == ';' || c == ':' || c == '?') {
+            t.seq.push_byte(c)
+        } else { t.state = 6 }
+    }
+    out.into_vec()
+}

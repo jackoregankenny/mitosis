@@ -1,0 +1,115 @@
+/// A 16550 serial port: the machine's console.
+namespace mitosis.uart
+
+const IER_RX: u8 = 1
+const IER_TX: u8 = 2
+const LCR_DLAB: u8 = 0x80
+const MCR_LOOP: u8 = 0x10
+
+pub struct Uart {
+    priv ier: u8 = 0
+    priv lcr: u8 = 0
+    priv mcr: u8 = 0
+    priv scratch: u8 = 0
+    priv divisor: u16 = 0
+    priv fifo: bool = false
+    /// The transmitter went empty and the guest has not been told yet.
+    priv tx_due: bool = false
+    priv input: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv taken: u64 = 0
+    /// Bytes the guest printed. The owner writes them out and clears this.
+    pub output: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Uart.new() -> Uart { Uart {} }
+
+pub fn Uart.type_in(mut u: Uart, bytes: [u8]) {
+    if u.taken == u.input.len() {
+        u.input.clear()
+        u.taken = 0
+    }
+    u.input.push_bytes(bytes)
+}
+
+priv fn has_input(u: Uart) -> bool { u.taken < u.input.len() }
+
+/// Level of the interrupt line.
+pub fn Uart.irq(u: Uart) -> bool {
+    (u.ier & IER_RX != 0 && has_input(u)) || (u.ier & IER_TX != 0 && u.tx_due)
+}
+
+pub fn Uart.read(mut u: Uart, reg: u64) -> u8 {
+    let dlab = u.lcr & LCR_DLAB != 0
+    match reg {
+        0 => {
+            if dlab { return (u.divisor & 0xff).to_u8() }
+            if !has_input(u) { return 0 }
+            let c = u.input.view_of()[u.taken]
+            u.taken += 1
+            c
+        }
+        1 => if dlab { (u.divisor >> 8).to_u8() } else { u.ier }
+        2 => {
+            let fifo: u8 = if u.fifo { 0xc0 } else { 0 }
+            if u.ier & IER_RX != 0 && has_input(u) { return fifo | 4 }
+            if u.ier & IER_TX != 0 && u.tx_due {
+                u.tx_due = false
+                return fifo | 2
+            }
+            fifo | 1
+        }
+        3 => u.lcr
+        4 => u.mcr
+        5 => if has_input(u) { 0x61 } else { 0x60 }
+        // In loopback the driver expects to see its own control lines come back.
+        6 => if u.mcr & MCR_LOOP != 0 {
+            ((u.mcr & 1) << 5) | ((u.mcr & 2) << 3) | ((u.mcr & 0xc) << 4)
+        } else { 0xb0 }
+        _ => u.scratch
+    }
+}
+
+pub fn Uart.write(mut u: Uart, reg: u64, value: u8) {
+    let dlab = u.lcr & LCR_DLAB != 0
+    match reg {
+        0 => if dlab { u.divisor = (u.divisor & 0xff00) | value.to_u16() } else {
+            if u.mcr & MCR_LOOP == 0 { u.output.push_byte(value) }
+            u.tx_due = true
+        }
+        1 => if dlab { u.divisor = (u.divisor & 0xff) | (value.to_u16() << 8) } else {
+            if value & IER_TX != 0 && u.ier & IER_TX == 0 { u.tx_due = true }
+            u.ier = value & 0xf
+        }
+        2 => { u.fifo = value & 1 != 0 }
+        3 => { u.lcr = value }
+        4 => { u.mcr = value & 0x1f }
+        7 => { u.scratch = value }
+        _ => ()
+    }
+}
+
+/// Everything but the text already printed. `Uart.thaw` reads it back.
+pub fn Uart.freeze(u: Uart, mut out: std.bytes.Bytes) {
+    for b in [u.ier, u.lcr, u.mcr, u.scratch, if u.fifo { 1 } else { 0 }, if u.tx_due { 1 } else { 0 }] { out.push_byte(b) }
+    out.push_u16_le(u.divisor)
+    let waiting = u.input.view_of()[u.taken..]
+    out.push_u32_le(waiting.len().to_u32())
+    out.push_bytes(waiting)
+}
+
+pub fn Uart.thaw(mut r: std.bytes.Reader) -> Option<Uart> {
+    let u = Uart {}
+    u.ier = r.u8()?
+    u.lcr = r.u8()?
+    u.mcr = r.u8()?
+    u.scratch = r.u8()?
+    let fifo = r.u8()?
+    let due = r.u8()?
+    if fifo > 1 || due > 1 { return .None }
+    u.fifo = fifo == 1
+    u.tx_due = due == 1
+    u.divisor = r.u16_le()?
+    let n = r.u32_le()?
+    u.input.push_bytes(r.take(n.to_u64())?)
+    .Some(move u)
+}

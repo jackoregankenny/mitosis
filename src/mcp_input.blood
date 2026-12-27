@@ -1,0 +1,46 @@
+namespace mitosis.mcp
+
+priv struct Input {
+    id: str = ""
+    partial: std.bytes.Bytes
+    lines: Vec<Vec<u8>> = []
+}
+
+priv fn fill(mut input: Input) -> bool needs { mitosis.host.Host } {
+    let buf: [u8; 8192] = [0; 8192]
+    let n = mitosis.host.Libc.read(0, mut buf)
+    if n <= 0 { return false }
+    for c in buf[..n.to_u64()] {
+        if c == '\n' {
+            input.lines.push(std.slice.to_vec(input.partial.view_of()))
+            input.partial.clear()
+        } else if input.partial.len() <= 262144 { input.partial.push_byte(c) }
+    }
+    true
+}
+
+/// Queue unrelated lines while a call waits. Closing the HTTP socket cancels exec.
+priv fn ready(mut input: Input, fd: i32, ms: i32) -> bool needs { mitosis.host.Host } fails { mitosis.console.Failure } {
+    if input.id == "" { return true }
+    let end = mitosis.host.Os.micros() + ms.to_u64() * 1000
+    let at: u64 = 0
+    while true {
+        while at < input.lines.len() {
+            let line = input.lines[at].clone()
+            at += 1
+            let v = std.json.Value.parse_bytes(line) catch { _e => continue }
+            if (field(v, "method").as_str() ?? "") == "notifications/cancelled" && std.json.encode(field(field(v, "params"), "requestId")) == input.id {
+                fail error("cancelled")
+            }
+        }
+        let now = mitosis.host.Os.micros()
+        if now >= end { return false }
+        let watch: [u64; 2] = [fd.to_u64() | (1 << 32), 1 << 32]
+        if mitosis.host.Libc.poll(mut watch, 2, ((end - now + 999) / 1000).to_i32()) <= 0 { return false }
+        if watch[1] >> 48 != 0 {
+            if input.lines.len() >= 128 { fail error("too many queued requests") }
+            if !fill(mut input) { fail error("client disconnected") }
+        } else if watch[0] >> 48 != 0 { return true }
+    }
+    false
+}

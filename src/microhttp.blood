@@ -1,0 +1,96 @@
+/// HTTP as Firecracker's API server speaks it: many requests on one connection, and bodies only with a Content-Length.
+/// `mitosis.http` is for the control API, where each connection carries one request.
+namespace mitosis.microhttp
+
+priv const HEAD: u64 = 16384
+
+pub struct Request {
+    pub method: str
+    /// As it was sent, without a host in front.
+    pub path: str
+    /// `.None` if there was none, or an empty one.
+    pub body: Option<Vec<u8>>
+}
+
+pub struct Wrong { pub text: str }
+
+pub enum Next {
+    /// More has to arrive first.
+    Wait
+    /// The same, and the client waits to be told to go on.
+    Invite
+    Whole { request: Request }
+}
+
+priv fn wrong(text: str) -> Wrong { Wrong { text: text.clone() } }
+
+/// Takes the first request off the front of `got`. A body may have `limit` bytes.
+pub fn take(mut got: std.bytes.Bytes, limit: u64) -> Next fails { Wrong } {
+    let all = got.view_of()
+    let end: u64 = 0
+    while end + 4 <= all.len() && !all[end..end + 4].eq(b"\r\n\r\n") {
+        if end > HEAD { fail wrong("The request's head is too long.") }
+        end += 1
+    }
+    if end + 4 > all.len() { return .Wait }
+    let text = std.text.from_utf8_slice(all[..end]) catch { _e => fail wrong("Invalid request.") }
+    let lines = text.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 { fail wrong("Invalid request.") }
+    if !["GET", "PUT", "PATCH", "DELETE"].to_vec().contains(first[0]) { fail wrong("Invalid HTTP Method: Unsupported HTTP method.") }
+    if first[2] != "HTTP/1.1" && first[2] != "HTTP/1.0" { fail wrong("Invalid HTTP Version: Unsupported HTTP version.") }
+    let path = first[1].clone()
+    if path.starts_with("http://") {
+        let slash = path.find_from("/", 7) catch { _e => fail wrong("Invalid URI: Empty URI not allowed.") }
+        path = path[slash..].clone()
+    }
+    if !path.starts_with("/") { fail wrong("Invalid URI: Empty URI not allowed.") }
+    let length: u64 = 0
+    let expects = false
+    for line in lines[1..] {
+        let at = line.find(":") catch { _e => fail wrong("Invalid header. Reason: Header not properly formatted.") }
+        let value = line[at + 1..].trim()
+        match std.text.ascii_lower_str(line[..at].clone()) {
+            "content-length" => { length = std.num.parse_u64(value) catch { _e => fail wrong("Invalid header. Reason: Invalid value. Key:Content-Length; Value:$value") } }
+            "transfer-encoding" => if std.text.ascii_lower_str(value) != "identity" { fail wrong("Invalid header. Reason: Transfer-Encoding is not supported, send a Content-Length.") }
+            "expect" => { expects = true }
+            _ => ()
+        }
+    }
+    if length > limit { fail wrong("Request payload with size $length is larger than the limit of $limit allowed by server.") }
+    let from = end + 4
+    if all.len() - from < length { return if expects && all.len() == from { .Invite } else { .Wait } }
+    let body: Option<Vec<u8>> = if length == 0 { .None } else { .Some(std.slice.to_vec(all[from..from + length])) }
+    let method = first[0].clone()
+    got.consume(from + length)
+    .Whole { request: Request { method, path, body } }
+}
+
+/// An answer. Like Firecracker's, it names no reason next to the status. `json` is empty for none. `old` warns that the request used something deprecated.
+pub fn answer(status: u64, json: str, old: bool) -> Vec<u8> {
+    let warning = if old { "Deprecation: true\r\n" } else { "" }
+    let kind = if json == "" { "" } else { "Content-Type: application/json\r\nContent-Length: ${json.len()}\r\n" }
+    std.bytes.of_str("HTTP/1.1 $status \r\nServer: Firecracker API\r\nConnection: keep-alive\r\n$warning$kind\r\n$json")
+}
+
+test "requests are taken one after the other" {
+    let got = std.bytes.Bytes.new()
+    got.push_str("GET / HTTP/1.1\r\nHost: localhost\r\n\r\nPUT /actions HTTP/1.1\r\ncontent-LENGTH: 2\r\n\r\n{")
+    let .Whole { request } = take(mut got, 100)? else { assert false }
+    assert request.method == "GET" && request.path == "/" && request.body.is_none()
+    assert take(mut got, 100)? is .Wait
+    got.push_str("}")
+    let .Whole { request: second } = take(mut got, 100)? else { assert false }
+    assert second.path == "/actions" && second.body is .Some(_) && got.len() == 0
+}
+
+test "an unfinished or malformed request is not answered as a whole one" {
+    let got = std.bytes.Bytes.new()
+    got.push_str("PUT /x HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n")
+    assert take(mut got, 100)? is .Invite
+    for bad in ["POST / HTTP/1.1\r\n\r\n", "GET / HTTP/2\r\n\r\n", "GET /\r\n\r\n", "PUT / HTTP/1.1\r\nContent-Length: 101\r\n\r\n", "PUT / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", "PUT / HTTP/1.1\r\nContent-Length: -1\r\n\r\n"] {
+        let b = std.bytes.Bytes.new()
+        b.push_str(bad)
+        assert (try take(mut b, 100)) is .Err(_)
+    }
+}

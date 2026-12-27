@@ -1,0 +1,110 @@
+namespace mitosis.firecracker
+
+@derive(Copy, std.Json)
+struct BalloonConfig {
+    pub amount_mib: u64
+    pub deflate_on_oom: bool
+    pub stats_polling_interval_s: u64 = 0
+    pub free_page_hinting: bool = false
+    pub free_page_reporting: bool = false
+}
+
+fn Vm.set_balloon(mut vm: Vm, v: std.json.Value) fails { Fault } {
+    for key in ["amount_mib", "deflate_on_oom", "stats_polling_interval_s", "free_page_hinting", "free_page_reporting"] {
+        if v.get_view(key) is .Some(field) { if field.is_null() { fail unreadable("invalid type: null for `$key`") } }
+    }
+    let g = given(v, ["amount_mib", "deflate_on_oom", "stats_polling_interval_s", "free_page_hinting", "free_page_reporting"], true)?
+    let .Some(amount) = g.number("amount_mib", 0xffff_ffff)? else { fail unreadable("missing field `amount_mib`") }
+    let .Some(relief) = g.flag("deflate_on_oom")? else { fail unreadable("missing field `deflate_on_oom`") }
+    let c = BalloonConfig {
+        amount_mib: amount, deflate_on_oom: relief
+        stats_polling_interval_s: g.number("stats_polling_interval_s", 65535)? ?? 0
+        free_page_hinting: g.flag("free_page_hinting")? ?? false
+        free_page_reporting: g.flag("free_page_reporting")? ?? false
+    }
+    if vm.state != .NotStarted { fail fault(AFTER) }
+    if amount > vm.size.mem_size_mib { fail fault("Balloon config error: Amount of pages requested is too large.") }
+    vm.balloon = .Some(c)
+    vm.configured = true
+}
+
+fn Vm.install_balloon(mut vm: Vm) {
+    let .Some(c) = vm.balloon else { return }
+    let features: u64 = 0
+    if c.deflate_on_oom { features += 4 }
+    if c.stats_polling_interval_s > 0 { features += 2 }
+    if c.free_page_hinting { features += 8 }
+    if c.free_page_reporting { features += 32 }
+    vm.machines[0].balloons[0].offer(features)
+    vm.machines[0].balloons[0].want(c.amount_mib * 256)
+}
+
+fn Vm.poll_balloon(mut vm: Vm, now: u64) needs { std.Unsafe } {
+    let .Some(c) = vm.balloon else { return }
+    if c.stats_polling_interval_s == 0 || vm.state != .Running || now < vm.next_stats { return }
+    vm.machines[0].question()
+    vm.next_stats = now + c.stats_polling_interval_s * 1_000_000
+}
+
+fn statistics(b: mitosis.balloon.Balloon) -> str {
+    let out = "{\"target_pages\":${b.target},\"actual_pages\":${b.actual},\"target_mib\":${b.target / 256},\"actual_mib\":${b.actual / 256}"
+    let names = ["swap_in", "swap_out", "major_faults", "minor_faults", "free_memory", "total_memory", "available_memory", "disk_caches", "hugetlb_allocations", "hugetlb_failures", "oom_kill", "alloc_stall", "async_scan", "direct_scan", "async_reclaim", "direct_reclaim"]
+    for i in 0..16u64 {
+        if b.tags & (1 << i) != 0 { out = "$out,\"${names[i]}\":${b.figures[i]}" }
+    }
+    "$out}"
+}
+
+fn Vm.balloon_request(mut vm: Vm, path: str, r: mitosis.microhttp.Request) -> str fails { Fault } {
+    let get = r.method == "GET"
+    if get && r.body.is_some() { fail fault("GET request cannot have a body.") }
+    let body = r.body.clone() ?? []
+    if path == "balloon" && r.method == "PUT" {
+        vm.set_balloon(parse(body)?)?
+        return ""
+    }
+    if !(get && path == "balloon") && vm.state == .NotStarted { fail fault(BEFORE) }
+    let .Some(c) = vm.balloon else { fail fault("Balloon config error: No balloon device found.") }
+    if get && path == "balloon" { return std.json.encode(c) }
+    if get && path == "balloon/statistics" {
+        if c.stats_polling_interval_s == 0 { fail fault("Internal VMM error: Balloon: Received stats query when stats are disabled.") }
+        return statistics(vm.machines[0].balloons[0])
+    }
+    if path.starts_with("balloon/hinting/") {
+        if !c.free_page_hinting { fail fault("Internal VMM error: Balloon: Attempting to use hinting when not enabled") }
+        for b in mut vm.machines[0].balloons {
+            if get && path == "balloon/hinting/status" { return "{\"host_cmd\":${b.command},\"guest_cmd\":${std.json.encode(b.reply)}}" }
+            if r.method == "PATCH" && !b.device.live() { fail fault("Internal VMM error: Balloon: Device not activated yet.") }
+            if r.method == "PATCH" && path == "balloon/hinting/stop" { b.set_command(1); return "" }
+            if r.method == "PATCH" && path == "balloon/hinting/start" {
+                let ack = true
+                if body.len() != 0 {
+                    let v = parse(body)?
+                    if v.get_view("acknowledge_on_stop") is .Some(field) { if field.is_null() { fail unreadable("invalid type: null for `acknowledge_on_stop`") } }
+                    ack = given(v, [], false)?.flag("acknowledge_on_stop")? ?? true
+                }
+                b.ack = ack
+                b.last = if b.last == 0 || b.last == 0xffff_ffff { 2 } else { b.last + 1 }
+                let cmd = b.last
+                b.set_command(cmd)
+                return ""
+            }
+        }
+    }
+    if r.method == "PATCH" && path == "balloon" {
+        let g = given(parse(body)?, ["amount_mib"], true)?
+        let .Some(n) = g.number("amount_mib", 0xffff_ffff)? else { fail unreadable("missing field `amount_mib`") }
+        if !vm.machines[0].balloons[0].device.live() { fail fault("Internal VMM error: Balloon: Device not activated yet.") }
+        if n > vm.size.mem_size_mib { fail fault("Internal VMM error: Balloon: Requested memory should be less than ${n}MiB") }
+        c.amount_mib = n
+        vm.machines[0].balloons[0].want(n * 256)
+    } else if r.method == "PATCH" && path == "balloon/statistics" {
+        let g = given(parse(body)?, ["stats_polling_interval_s"], true)?
+        let .Some(n) = g.number("stats_polling_interval_s", 65535)? else { fail unreadable("missing field `stats_polling_interval_s`") }
+        if (n == 0) != (c.stats_polling_interval_s == 0) { fail fault("Internal VMM error: Balloon: Statistics cannot be enabled/disabled after activation.") }
+        c.stats_polling_interval_s = n
+        vm.next_stats = 0
+    } else { fail fault("Invalid request method and/or path: ${r.method} $path.") }
+    vm.balloon = .Some(c)
+    ""
+}

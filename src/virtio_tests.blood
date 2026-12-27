@@ -1,0 +1,286 @@
+/// What the disk and network do with guests that are wrong, or hostile.
+namespace mitosis.virtio_tests
+
+priv const SIZE: u64 = 1_048_576
+priv const BASE: u64 = 0x4000_0000
+
+pub fn ram() -> mitosis.virtio.Ram needs { mitosis.host.Host } fails { mitosis.host.Refused } {
+    mitosis.virtio.Ram { host: mitosis.host.guest_memory(SIZE)?, base: BASE, size: SIZE }
+}
+
+/// Queue `q` with `n` entries: its table at `at`, then the avail ring, then the used ring, a page apart.
+pub fn start(mut d: mitosis.virtio.Device, r: mitosis.virtio.Ram, q: u64, at: u64, n: u64) {
+    let _ = d.write(0x030, q, r)
+    let _ = d.write(0x038, n, r)
+    let _ = d.write(0x080, BASE + at, r)
+    let _ = d.write(0x090, BASE + at + 4096, r)
+    let _ = d.write(0x0a0, BASE + at + 8192, r)
+    let _ = d.write(0x044, 1, r)
+}
+
+pub fn accept(mut d: mitosis.virtio.Device, r: mitosis.virtio.Ram, low: u64) {
+    let _ = d.write(0x024, 0, r)
+    let _ = d.write(0x020, low, r)
+    let _ = d.write(0x024, 1, r)
+    let _ = d.write(0x020, 1, r)
+    let _ = d.write(0x070, 0xb, r)
+    let _ = d.write(0x070, 0xf, r)
+}
+
+priv fn put(r: mitosis.virtio.Ram, at: u64, value: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(r.host + at).write_at(0, value) }
+
+/// Entry `i` of the table at `table`.
+pub fn entry(r: mitosis.virtio.Ram, table: u64, i: u64, at: u64, len: u64, flags: u64, next: u64) needs { std.Unsafe } {
+    put(r, table + i * 16, at)
+    put(r, table + i * 16 + 8, len | (flags << 32) | (next << 48))
+}
+
+test "memory outside RAM is never found" {
+    let r = mitosis.virtio.Ram { host: 0x1000, base: BASE, size: SIZE }
+    assert r.find(BASE, SIZE).is_some()
+    assert r.find(BASE - 1, 1).is_none()
+    assert r.find(BASE, SIZE + 1).is_none()
+    assert r.find(BASE + SIZE, 1).is_none()
+    assert r.find(BASE + 16, std.u64.MAX).is_none()
+    assert r.find(std.u64.MAX, 2).is_none()
+}
+
+test "a queue with rings outside RAM never becomes ready" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, std.Unsafe } {
+        let r = ram()?
+        let d = mitosis.virtio.Device.new(2, 0, 0, 1, [])
+        start(mut d, r, 0, SIZE - 4096, 256)
+        assert d.read(0x044, 4) == 0
+        start(mut d, r, 0, 0, 100)
+        assert d.read(0x044, 4) == 0
+        start(mut d, r, 0, 0, 128)
+        assert d.read(0x044, 4) == 1
+    }
+}
+
+test "features that were not offered are refused" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, std.Unsafe } {
+        let r = ram()?
+        let d = mitosis.virtio.Device.new(2, 4, 0, 1, [])
+        accept(mut d, r, 1 << 28)
+        assert d.read(0x070, 4) & 8 == 0 && !d.live()
+        let e = mitosis.virtio.Device.new(2, 4, 0, 1, [])
+        accept(mut e, r, 4)
+        assert e.read(0x070, 4) & 8 == 8 && e.live()
+    }
+}
+
+test "loops, wild addresses and impossible counts break the queue, not the host" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, std.Unsafe } {
+        for wrong in 0..4u64 {
+            let r = ram()?
+            let d = mitosis.disk.Disk.new(-1, SIZE)
+            accept(mut d.device, r, 0)
+            start(mut d.device, r, 0, 0, 8)
+            entry(r, 0, 0, BASE + 65536, 16, 1, 1)
+            match wrong {
+                0 => entry(r, 0, 1, BASE + 65552, 16, 1, 0)
+                1 => entry(r, 0, 1, BASE + SIZE - 8, 16, 2, 0)
+                2 => entry(r, 0, 1, BASE + 65552, 16, 1, 5000)
+                _ => entry(r, 0, 1, BASE + 65552, 16, 2, 0)
+            }
+            // The avail ring: its index is the second half-word.
+            put(r, 4096, if wrong == 3 { 900 << 16 } else { 1 << 16 })
+            d.work(r)
+            assert !d.device.live() && d.device.read(0x070, 4) & 0x40 != 0
+            // A reset brings it back.
+            assert d.device.write(0x070, 0, r) == .Reset
+        }
+    }
+}
+
+test "private networks and this Mac are out of reach" {
+    for ip in ["127.0.0.1", "10.1.2.3", "192.168.1.1", "172.16.0.1", "172.31.255.255", "169.254.169.254", "100.100.1.1", "0.0.0.0", "224.0.0.1", "255.255.255.255"] {
+        assert !mitosis.net.public_address(mitosis.outside.parse_ip(ip) ?? 0x0808_0808)
+    }
+    for ip in ["1.1.1.1", "172.32.0.1", "192.169.0.1", "100.128.0.1", "8.8.8.8"] {
+        assert mitosis.net.public_address(mitosis.outside.parse_ip(ip) ?? 0)
+    }
+}
+
+test "a frozen device comes back only if it fits" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, std.Unsafe } {
+        let r = ram()?
+        let d = mitosis.virtio.Device.new(2, 4, 0, 1, [])
+        accept(mut d, r, 4)
+        start(mut d, r, 0, 0, 128)
+        let b = std.bytes.Bytes.new()
+        d.freeze(mut b)
+        let copy = mitosis.virtio.Device.new(2, 4, 0, 1, [])
+        let from = std.bytes.Reader.new(b.view_of())
+        assert copy.thaw(mut from, r).is_some() && copy.live() && copy.read(0x044, 4) == 1
+        let small = mitosis.virtio.Ram { host: r.host, base: BASE, size: 4096 }
+        let other = mitosis.virtio.Device.new(2, 4, 0, 1, [])
+        let again = std.bytes.Reader.new(b.view_of())
+        assert other.thaw(mut again, small).is_none()
+    }
+}
+
+priv fn roll(mut x: u64) -> u64 {
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x
+}
+
+/// Mostly plausible requests with random damage, because pure noise is thrown out at the first check.
+priv fn scramble(r: mitosis.virtio.Ram, table: u64, mut x: u64, turn: u64, frame: bool) needs { std.Unsafe } {
+    for i in 0..8u64 {
+        let wild = roll(mut x) % 60 == 0
+        let at = if wild { roll(mut x) } else { BASE + 65536 + i * 4096 }
+        let len = if roll(mut x) % 60 == 0 { roll(mut x) & 0xffff_ffff } else { roll(mut x) % 1600 }
+        let flags = if roll(mut x) % 40 == 0 { roll(mut x) & 7 } else if table == 0 { roll(mut x) % 4 } else { roll(mut x) % 2 }
+        entry(r, table, i, at, len, flags, if roll(mut x) % 40 == 0 { roll(mut x) & 0xffff } else { (i + 1) % 8 })
+        for w in 0..8u64 { put(r, 65536 + i * 4096 + w * 8, if roll(mut x) % 3 == 0 { roll(mut x) } else { roll(mut x) % 5 }) }
+        if frame {
+            // An IPv4 packet with a TCP or UDP header full of noise, behind the 12 bytes of the card's own.
+            let b = std.ffi.MutPtr.from_raw<u8>(r.host + 65536 + i * 4096 + 12)
+            b.write_at(12, 8)
+            b.write_at(13, if roll(mut x) % 10 == 0 { 6 } else { 0 })
+            b.write_at(14, 0x45)
+            b.write_at(16, (roll(mut x) % 5).to_u8())
+            b.write_at(17, (roll(mut x) & 0xff).to_u8())
+            b.write_at(20, 0)
+            b.write_at(21, 0)
+            b.write_at(23, if roll(mut x) % 4 == 0 { 1 } else { 6 })
+            for (k, v) in [(26u64, 10u8), (27, 0), (28, 2), (29, 15), (30, 10), (31, 0), (32, 2), (33, 2)] { b.write_at(k, v) }
+        }
+    }
+    let avail = std.ffi.MutPtr.from_raw<u16>(r.host + table + 4096)
+    for k in 0..8u64 { avail.write_at(2 + k, (roll(mut x) % 8).to_u16()) }
+    avail.write_at(1, (turn & 0xffff).to_u16())
+}
+
+test "a hundred thousand damaged disk requests" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, std.Unsafe } {
+        let r = ram()?
+        let x: u64 = 0x1234_5678_9abc
+        let d = mitosis.disk.Disk.new(-1, SIZE)
+        let served: u64 = 0
+        for turn in 1..100_001u64 {
+            if !d.device.live() {
+                let _ = d.device.write(0x070, 0, r)
+                accept(mut d.device, r, 0)
+                start(mut d.device, r, 0, 0, 8)
+            }
+            scramble(r, 0, mut x, d.device.queues[0].taken.to_u64() + 1, false)
+            d.work(r)
+            if d.device.live() { served += 1 }
+        }
+        assert served > 5_000
+    }
+}
+
+test "a hundred thousand damaged packets" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, std.Unsafe } {
+        let r = ram()?
+        let x: u64 = 0xdead_beef_cafe
+        let n = mitosis.net.Net.new(0)
+        let served: u64 = 0
+        for turn in 1..100_001u64 {
+            if !n.device.live() {
+                let _ = n.device.write(0x070, 0, r)
+                n.drop_all()
+                accept(mut n.device, r, (1 << 1) | (1 << 15))
+                start(mut n.device, r, 0, 0, 8)
+                start(mut n.device, r, 1, 16384, 8)
+            }
+            scramble(r, 0, mut x, n.device.queues[0].taken.to_u64() + 1, false)
+            scramble(r, 16384, mut x, n.device.queues[1].taken.to_u64() + 1, true)
+            n.work(1, r)
+            if n.device.live() { served += 1 }
+        }
+        assert served > 5_000
+    }
+}
+
+test "disk batches finish the original count even when the avail index changes" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, std.Unsafe } {
+        let r = ram()?
+        let d = mitosis.disk.Disk.new(-1, SIZE)
+        accept(mut d.device, r, 0)
+        start(mut d.device, r, 0, 0, 16)
+        entry(r, 0, 0, BASE + 65536, 16, 1, 1)
+        entry(r, 0, 1, BASE + 65536, SIZE / 2, 3, 2)
+        entry(r, 0, 2, BASE + 65552, 1, 2, 0)
+        put(r, 4096, 12 << 16)
+        d.work(r)
+        assert d.device.pending == 4
+        put(r, 4096, 900 << 16)
+        d.work(r)
+        assert d.device.pending == 0 && d.device.live()
+    }
+}
+
+test "a bad final block segment never changes the backing file" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, std.Unsafe } {
+        let r = ram()?
+        let path = "out/block-test-${mitosis.host.Libc.pid()}"
+        let fd = mitosis.outside.open(path, .NewBoth)?
+        let _ = try mitosis.outside.unlink(path)
+        defer { let _ = mitosis.host.Libc.close(fd) }
+        assert mitosis.host.Libc.truncate(fd, 1024) == 0
+        let d = mitosis.disk.Disk.new(fd, 1024)
+        accept(mut d.device, r, 0)
+        start(mut d.device, r, 0, 0, 8)
+        entry(r, 0, 0, BASE + 65536, 16, 1, 1)
+        entry(r, 0, 1, BASE + 66048, 512, 1, 2)
+        entry(r, 0, 2, BASE + 66560, 512, 3, 3)
+        entry(r, 0, 3, BASE + 67072, 1, 2, 0)
+        put(r, 65536, 1)
+        put(r, 66048, 777)
+        put(r, 4096, 1 << 16)
+        d.work(r)
+        assert std.ffi.Ptr.from_raw<u8>(r.host + 67072).read_at(0) == 1
+        assert mitosis.host.Libc.read_at(fd, r.host + 70000, 8, 0) == 8
+        assert std.ffi.Ptr.from_raw<u64>(r.host + 70000).read_at(0) == 0
+    }
+}
+
+
+test "x86 packed RAM skips the entire MMIO aperture" {
+    let r = mitosis.virtio.Ram { host: 4096, base: 0, size: 6 << 30 }
+    assert r.find(0xbfff_f000,4096) == .Some(0xc000_0000)
+    assert r.find(0xbfff_f000,4097).is_none()
+    assert r.find(0xc000_0000,1).is_none()
+    assert r.find(0xe000_0000,1).is_none()
+    assert r.find(0xffff_ffff,1).is_none()
+    assert r.find(0x1_0000_0000,4096) == .Some(0xc000_1000)
+    assert r.find(7 << 30,1).is_none()
+    assert r.find(std.u64.MAX,1).is_none()
+    assert r.physical(0xc000_0000) == 0x1_0000_0000
+    let arm = mitosis.virtio.Ram { host: 4096, base: 0x8000_0000, size: 6 << 30 }
+    assert arm.find(0xe000_0000,4096) == .Some(0x6000_1000)
+}
+
+test "high virtqueue rings can describe both low and high buffers" {
+    provide { mitosis.host.Libc, mitosis.mac.Darwin, mitosis.mac.MacOs, std.Unsafe } {
+        let low = mitosis.virtio.LOW_RAM
+        let high = mitosis.virtio.HIGH_RAM
+        let host = mitosis.host.guest_memory(low + SIZE)?
+        defer { let _ = mitosis.host.Libc.unmap(host,low + SIZE) }
+        let r = mitosis.virtio.Ram { host, base: 0, size: low + SIZE }
+        let d = mitosis.virtio.Device.new(1,0,0,1,[])
+        let _ = d.write(0x038,8,r)
+        for i in 0..3u64 {
+            let _ = d.write(0x080 + i * 16,i * 4096,r)
+            let _ = d.write(0x084 + i * 16,1,r)
+        }
+        let _ = d.write(0x044,1,r)
+        assert d.queues[0].ready
+        entry(r,low,0,0x10000,512,1,1)
+        entry(r,low,1,high+0x10000,512,2,0)
+        put(r,low+4096,1 << 16)
+        let chain = d.queues[0].take_waiting(r)?
+        assert chain.parts[0].host == host + 0x10000
+        assert chain.parts[1].host == host + low + 0x10000
+        d.queues[0].give(r,0,512)
+        assert d.queues[0].publish(r)
+        assert std.ffi.Ptr.from_raw<u16>(host+low+8192).read_at(1) == 1
+    }
+}

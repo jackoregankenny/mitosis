@@ -1,0 +1,9 @@
+JSON formatting and object key order are immaterial. List order and JSON types must match.
+Serial framing whitespace and CRLF vary with terminal line discipline.
+The host-generated TAP name in GET /vm/config becomes TAP because each run owns a new interface.
+Balloon swap, fault, free, total, available, cache and hugetlb counters vary by boot. Compare presence and JSON type. Compare actual and target sizes exactly.
+Metrics compare field names rather than timestamps and counters. Explicit flush must produce two records. Log probes require nonempty output, level and source fields.
+Compare the vsock handshake success prefix because the port is allocated per connection. Never record the MMDS token. Check its use and expiration.
+Classify a 4 MiB read at 1 MiB/s as 2 to 9 seconds to allow initial tokens and scheduling. Serial flood output must stay between 4096 and 11999 bytes and report drops.
+Guest clock delta must be 0 to 59 seconds. Balloon page reclamation must exceed 8 MiB from a dirty 60 MiB guest allocation. Compare these bounds because exact timing and RSS vary.
+Compare the jail's observed identity, namespace and seccomp properties. Process numbers and random temporary directories are not stable identifiers.

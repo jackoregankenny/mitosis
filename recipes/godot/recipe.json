@@ -1,0 +1,12 @@
+{
+  "about": "Godot without a window. Alpine has it in edge/testing only, so parts of the system come from edge too.",
+  "files": [
+    {"from": "project.godot", "to": "/work/project.godot"},
+    {"from": "main.gd", "to": "/work/main.gd"}
+  ],
+  "steps": ["E=https://dl-cdn.alpinelinux.org/alpine/edge; apk add --no-cache --repository $E/main --repository $E/community --repository $E/testing godot"],
+  "env": ["NAME=godot"],
+  "cwd": "/work",
+  "warm": "godot --headless --script main.gd",
+  "check": "godot --headless --script main.gd | grep -q 'hello from godot'"
+}

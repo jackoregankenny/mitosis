@@ -1,0 +1,939 @@
+/// A network card, and the network behind it.
+///
+/// Each card learns its IPv4 address, initially 10.0.2.15, on a network of its own whose only other member is this file.
+/// So a forked machine never has to change its address. TCP from the guest ends here and carries on through ordinary
+/// sockets of the host, which needs no special rights. The link is host memory: it neither damages nor reorders
+/// packets, but the guest may drop what it has no room for, so what it has not acknowledged is kept and sent again.
+namespace mitosis.net
+
+const GUEST: u32 = 0x0a00_020f
+priv const GATEWAY: u32 = 0x0a00_0202
+priv const NAMES: u32 = 0x0a00_0203
+priv const MTU: u64 = 16384
+priv const MSS: u64 = MTU - 40
+/// Bytes kept in each direction of each connection.
+priv const ROOM: u64 = 262_144
+priv const SCALE: u8 = 3
+priv const FLOWS: u64 = 512
+priv const TALKS: u64 = 128
+priv const RETRY_MS: u64 = 200
+/// Timers before a guest that says nothing is given up: ten seconds to accept a connection, two minutes after that.
+priv const PATIENCE: u32 = 50
+priv const LONG_PATIENCE: u32 = 600
+
+priv const FIN: u8 = 1
+priv const SYN: u8 = 2
+priv const RST: u8 = 4
+priv const PSH: u8 = 8
+priv const ACK: u8 = 16
+
+priv const CSUM: u64 = 1 << 0
+priv const GUEST_CSUM: u64 = 1 << 1
+priv const GIVE_MTU: u64 = 1 << 3
+priv const GIVE_MAC: u64 = 1 << 5
+priv const MERGE: u64 = 1 << 15
+/// struct virtio_net_hdr_v1, before every packet.
+priv const PREFIX: u64 = 12
+
+/// Size of a packet with no data and no options.
+priv const END: u64 = 54
+
+priv const NAME_LISTENER: u64 = 1 << 62
+priv const NAME_TALK: u64 = 1 << 61
+
+@derive(Copy, std.Eq, std.Show)
+enum Phase {
+    /// The host socket is connecting.
+    Connecting
+    /// SYN sent to the guest, with ACK if the guest began. Not acknowledged yet.
+    Greeting
+    Open
+    Gone
+}
+
+/// One TCP connection. "Down" is toward the guest, "up" is toward the host.
+struct Flow {
+    local: u32 = GUEST
+    name: u64
+    fd: i32
+    phase: Phase
+    guest_port: u16
+    peer: u32
+    peer_port: u16
+    /// The guest began it.
+    outbound: bool
+    /// Number of the first byte in `down`.
+    una: u32
+    down: std.bytes.Bytes
+    sent: u64
+    down_ended: bool
+    fin_sent: bool
+    fin_acked: bool
+    /// Number of the next byte expected from the guest.
+    next: u32
+    up: std.bytes.Bytes
+    up_ended: bool
+    up_shut: bool
+    window: u64
+    scale: u8
+    /// Both sides offered window scaling, so both use it.
+    scaled: bool
+    readable: bool
+    writable: bool
+    owes_ack: bool
+    owes_hello: bool
+    /// The guest acknowledged something since the last timer.
+    moved: bool
+    /// Timers since the guest was last heard from, while something was owed to it.
+    tries: u32
+    /// Where to end an older connection that the guest confuses with this one.
+    stale: Option<u32>
+}
+
+/// One UDP conversation.
+struct Talk { local: u32, readable: bool = false, name: u64, fd: i32, guest_port: u16, peer: u32, peer_port: u16 }
+
+@derive(Copy)
+pub struct Door { pub host: u16, pub guest: u16 }
+
+struct Listener { fd: i32, guest: u16, file: bool }
+
+pub struct Net {
+    pub tap_fd: i32 = -1
+    priv waiting_tap: Vec<u8> = []
+    priv datagram: Vec<u8> = []
+    priv cursor: u64 = 0
+    pub udp_due: u64 = 0xffff_ffff_ffff_ffff
+    priv guest: u32 = GUEST
+    pub tx: mitosis.limits.Limit = mitosis.limits.Limit {}
+    pub metadata: Metadata = Metadata {}
+    pub device: mitosis.virtio.Device
+    /// Readable whenever `Net.wake` has something to do.
+    pub kq: i32
+    priv flows: Vec<Flow>
+    priv talks: Vec<Talk>
+    priv listeners: Vec<Listener>
+    priv names_to: u32
+    priv counter: u64
+    priv alarmed: bool
+    /// The guest can be reached, but reaches nothing itself.
+    pub closed: bool
+    /// Packets that end the connections of the machine this one was copied from. Kept until the guest has room.
+    priv ends: std.bytes.Bytes
+}
+
+priv const GUEST_MAC: [u8; 6] = [0x02, 0x4d, 0x49, 0x54, 0x4f, 0x15]
+priv const OUR_MAC: [u8; 6] = [0x02, 0x4d, 0x49, 0x54, 0x4f, 0x02]
+
+/// A card with no sockets behind it, to check a frozen state against.
+pub fn Net.blank() -> Net { card(0, -1) }
+
+priv fn card(names_to: u32, kq: i32) -> Net {
+    let config = std.bytes.Bytes.new()
+    config.push_bytes(GUEST_MAC)
+    config.push_u16_le(1)
+    config.push_u16_le(1)
+    config.push_u16_le(MTU.to_u16())
+    Net {
+        device: mitosis.virtio.Device.new(1, CSUM | GUEST_CSUM | GIVE_MTU | GIVE_MAC | MERGE, GUEST_CSUM | MERGE, 2, config.into_vec())
+        kq
+        flows: []
+        talks: []
+        listeners: []
+        names_to
+        counter: 1
+        alarmed: false
+        closed: false
+        ends: std.bytes.Bytes.new()
+    }
+}
+
+pub fn Net.attached(fd: i32, names_to: u32) -> Net needs { mitosis.host.Host } {
+    if fd < 0 { return Net.new(names_to) }
+    let n = Net.blank()
+    n.closed = true
+    n.tap_fd = fd
+    n.kq = fd
+    n
+}
+
+/// `names_to` is the name server that queries to 10.0.2.3 go to.
+pub fn Net.new(names_to: u32) -> Net needs { mitosis.host.Host } {
+    let n = card(names_to, mitosis.host.Os.queue())
+    // Copies of one machine should not all begin with the ports that it used last.
+    n.counter = random32().to_u64()
+    n
+}
+
+/// Connections to `d.host` on this Mac reach `d.guest` in the machine. False if the port is taken.
+pub fn Net.open_door(mut n: Net, d: Door) -> bool needs { mitosis.host.Host } {
+    let .Some(fd) = mitosis.sock.listen(d.host) else { return false }
+    n.listen(fd, d.guest, false)
+}
+
+/// Connections to the socket file `path` reach port `guest` in the machine.
+pub fn Net.open_file(mut n: Net, path: str, guest: u16) -> bool needs { mitosis.host.Host } {
+    let .Some(fd) = mitosis.sock.listen_file(path) else { return false }
+    n.listen(fd, guest, true)
+}
+
+priv fn Net.listen(mut n: Net, fd: i32, guest: u16, file: bool) -> bool needs { mitosis.host.Host } {
+    if !mitosis.host.Os.watch(n.kq, fd, NAME_LISTENER | n.listeners.len(), false) {
+        let _ = mitosis.host.Libc.close(fd)
+        return false
+    }
+    n.listeners.push(Listener { fd, guest, file })
+    true
+}
+
+/// The doors that are open, with the ports they were given if they asked for port 0.
+pub fn Net.doors(n: Net) -> Vec<Door> needs { mitosis.host.Host } {
+    let out: Vec<Door> = []
+    for l in n.listeners {
+        if !l.file { out.push(Door { host: mitosis.sock.port(l.fd), guest: l.guest }) }
+    }
+    out
+}
+
+/// Addresses a guest may reach: the public internet. The Mac itself and private networks stay out of reach.
+pub fn public_address(ip: u32) -> bool {
+    let a = ip >> 24
+    let b = (ip >> 16) & 0xff
+    !(a == 0 || a == 10 || a == 127 || a >= 224
+        || (a == 100 && b >= 64 && b < 128)
+        || (a == 169 && b == 254)
+        || (a == 172 && b >= 16 && b < 32)
+        || (a == 192 && b == 168)
+        || (a == 192 && b == 0)
+        || (a == 198 && (b == 18 || b == 19)))
+}
+
+priv fn Net.route(n: Net, ip: u32, port: u16) -> Option<u32> needs { mitosis.host.Host } {
+    if n.closed { return .None }
+    if ip == NAMES && port == 53 { return .Some(n.names_to) }
+    if !public_address(ip) { return .None }
+    // A UDP connect chooses a source address without sending a packet.
+    let fd = mitosis.sock.open(false)?
+    defer { let _ = mitosis.host.Libc.close(fd) }
+    let at: [u8; 16] = [0; 16]
+    let size: [u32; 1] = [16]
+    if mitosis.host.Libc.connect(fd, mitosis.sock.address(ip, port)) != 0 ||
+        mitosis.host.Libc.name(fd, mut at, mut size) != 0 || be32(at, 4) == ip { return .None }
+    .Some(ip)
+}
+
+pub fn checksum(b: [u8]) -> u16 {
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        sum += (b[i].to_u64() << 8) | b[i + 1].to_u64()
+        i += 2
+    }
+    if i < b.len() { sum += b[i].to_u64() << 8 }
+    while sum >> 16 != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+    (~sum & 0xffff).to_u16()
+}
+
+/// Puts one packet, in two pieces, into the guest's buffers. False if there is no room now.
+priv fn emit(mut d: mitosis.virtio.Device, ram: mitosis.virtio.Ram, head: [u8], body: [u8]) -> bool
+    needs { mitosis.host.Host, std.Unsafe } fails { mitosis.virtio.Broken } {
+    deliver(mut d, ram, head, body, [])?
+}
+
+priv fn deliver(mut d: mitosis.virtio.Device, ram: mitosis.virtio.Ram, head: [u8], body: [u8], header: [u8]) -> bool
+    needs { mitosis.host.Host, std.Unsafe } fails { mitosis.virtio.Broken } {
+    let total = PREFIX + head.len() + body.len()
+    let chains: Vec<mitosis.virtio.Chain> = []
+    let room: u64 = 0
+    while room < total {
+        let .Some(c) = d.queues[0].take(ram)? else {
+            d.stats.inc("no_rx_avail_buffer")
+            d.queues[0].untake(chains.len())
+            return false
+        }
+        for p in c.parts {
+            if !p.write { fail mitosis.virtio.Broken { why: 20 } }
+            room += p.len
+        }
+        chains.push(c)
+    }
+    if chains[0].parts[0].len < PREFIX { fail mitosis.virtio.Broken { why: 21 } }
+    let blocked = d.limit.blocked
+    if !d.limit.take(total) {
+        if !blocked { d.stats.inc("rx_rate_limiter_throttled") }
+        d.queues[0].untake(chains.len())
+        return false
+    }
+    if blocked { d.stats.inc("rx_event_rate_limiter_count") }
+    d.stats.inc("rx_count")
+    d.stats.inc("rx_packets_count")
+    d.stats.add("rx_bytes_count", total)
+    let prefix = std.bytes.Bytes.new()
+    // The checksums are left out, and this says that the packet is good without them.
+    if header.len() == 10 { prefix.push_bytes(header) } else { prefix.push_byte(2); prefix.push_byte(0); prefix.push_u64_le(0) }
+    prefix.push_u16_le(chains.len().to_u16())
+    if header.len() == 0 { prefix.push_bytes(d.config[..6]) }
+    let at: u64 = 0
+    for c in chains {
+        let filled: u64 = 0
+        for p in c.parts {
+            let into: u64 = 0
+            while into < p.len && at < total {
+                let (piece, from) = if at < prefix.len() { (prefix.view_of(), at) } else if at < PREFIX + head.len() { (head, at - PREFIX) } else { (body, at - PREFIX - head.len()) }
+                let k = std.num.min(piece.len() - from, p.len - into)
+                let _ = mitosis.host.Libc.copy_in(p.host + into, piece[from..from + k], k)
+                into += k
+                at += k
+            }
+            filled += into
+        }
+        d.queues[0].give(ram, c.head, filled)
+    }
+    if d.queues[0].publish(ram) { d.interrupt = d.interrupt | 1 }
+    true
+}
+
+/// Ethernet and IPv4 headers for `len` more bytes.
+priv fn ip_header(guest: u32, protocol: u8, from: u32, len: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(GUEST_MAC)
+    b.push_bytes(OUR_MAC)
+    b.push_u16_be(0x0800)
+    b.push_u16_be(0x4500)
+    b.push_u16_be((20 + len).to_u16())
+    b.push_u32_be(0x4000)
+    b.push_byte(64)
+    b.push_byte(protocol)
+    b.push_u16_be(0)
+    b.push_u32_be(from)
+    b.push_u32_be(guest)
+    let sum = checksum(b.view_of()[14..34])
+    b.put_u16_be(24, sum)
+    b
+}
+
+/// `scaled` says whether a SYN offers window scaling.
+priv fn tcp_header(guest: u32, peer: u32, peer_port: u16, guest_port: u16, seq: u32, ack: u32, flags: u8, window: u64, len: u64, scaled: bool) -> std.bytes.Bytes {
+    let options: u64 = if flags & SYN != 0 { if scaled { 8 } else { 4 } } else { 0 }
+    let b = ip_header(guest, 6, peer, 20 + options + len)
+    b.push_u16_be(peer_port)
+    b.push_u16_be(guest_port)
+    b.push_u32_be(seq)
+    b.push_u32_be(if flags & ACK != 0 { ack } else { 0 })
+    b.push_byte((((20 + options) / 4) << 4).to_u8())
+    b.push_byte(flags)
+    b.push_u16_be(std.num.min(window, 0xffff).to_u16())
+    b.push_u32_be(0)
+    if options != 0 {
+        b.push_u16_be(0x0204)
+        b.push_u16_be(MSS.to_u16())
+        if scaled { b.push_u32_be(0x0103_0300 | SCALE.to_u32()) }
+    }
+    b
+}
+
+/// A TCP segment from the guest, taken apart.
+struct Segment { guest_port: u16, peer: u32, peer_port: u16, seq: u32, ack: u32, flags: u8, window: u64, scale: u8, scaled: bool }
+
+/// Reads the TCP header at the start of `b`. Also says where the data begins.
+priv fn segment(b: [u8], peer: u32) -> Option<(Segment, u64)> {
+    let r = std.bytes.Reader.new(b)
+    let guest_port = r.u16_be()?
+    let peer_port = r.u16_be()?
+    let seq = r.u32_be()?
+    let ack = r.u32_be()?
+    let size = (r.u8()? >> 4).to_u64() * 4
+    let flags = r.u8()?
+    let window = r.u16_be()?.to_u64()
+    if size < 20 || size > b.len() { return .None }
+    let scale: u8 = 0
+    let scaled = false
+    let i: u64 = 20
+    while i < size {
+        if b[i] == 0 { break }
+        if b[i] == 1 {
+            i += 1
+            continue
+        }
+        if i + 1 >= size || b[i + 1] < 2 || i + b[i + 1].to_u64() > size { break }
+        if b[i] == 3 && b[i + 1] == 3 {
+            scale = std.num.min(b[i + 2], 14)
+            scaled = true
+        }
+        i += b[i + 1].to_u64()
+    }
+    .Some((Segment { guest_port, peer, peer_port, seq, ack, flags, window, scale, scaled }, size))
+}
+
+/// Everything waiting in the guest's transmit queue.
+priv fn Net.transmit(mut n: Net, ram: mitosis.virtio.Ram)
+    needs { mitosis.host.Host, std.Unsafe } fails { mitosis.virtio.Broken } {
+    let any = false
+    let packet: Vec<u8> = Vec.filled(PREFIX + 65550, 0)
+    if n.device.pending == 0 || n.tx.blocked { n.device.pending = n.device.queues[1].waiting(ram)? }
+    if n.device.pending == 0 { n.device.stats.inc("no_tx_avail_buffer") }
+    let bytes: u64 = 0
+    while n.device.pending > 0 && bytes < 4 << 20 {
+        let c = n.device.queues[1].take_waiting(ram)?
+        n.device.pending -= 1
+        let len: u64 = 0
+        for p in c.parts {
+            if p.write || p.len > packet.len() - len { fail mitosis.virtio.Broken { why: 22 } }
+            let _ = mitosis.host.Libc.copy_bytes(mut packet[len..], p.host, p.len)
+            len += p.len
+            bytes += p.len
+        }
+        let blocked = n.tx.blocked
+        if !n.tx.take(len) {
+            if !blocked { n.device.stats.inc("tx_rate_limiter_throttled") }
+            n.device.queues[1].untake(1)
+            n.device.pending += 1
+            break
+        }
+        if blocked { n.device.stats.inc("tx_rate_limiter_event_count") }
+        n.device.stats.inc("tx_count")
+        n.device.stats.inc("tx_packets_count")
+        n.device.stats.add("tx_bytes_count", len)
+        if len < PREFIX + 14 { n.device.stats.inc("tx_malformed_frames") }
+        else if !packet[PREFIX + 6..PREFIX + 12].eq(n.device.config[..6]) { n.device.stats.inc("tx_spoofed_mac_count") }
+        n.device.queues[1].give(ram, c.head, 0)
+        any = true
+        if len >= PREFIX + 14 {
+            let frame = packet[PREFIX..len]
+            let target = if be16(frame, 12) == 0x0806 && frame.len() >= 42 { be32(frame, 38) } else if be16(frame, 12) == 0x0800 && frame.len() >= 34 { be32(frame, 30) } else { 0 }
+            if n.tap_fd < 0 || (target != 0 && target == n.metadata.address) { n.packet(ram, frame)? }
+            else {
+                let start = mitosis.host.Os.micros()
+                if mitosis.host.Libc.write(n.tap_fd, packet[..len]) != len.to_i64() { n.device.stats.inc("tap_write_fails") }
+                n.device.stats.record("tap_write_agg", mitosis.host.Os.micros() - start)
+            }
+        }
+    }
+    if any && n.device.queues[1].publish(ram) { n.device.interrupt = n.device.interrupt | 1 }
+}
+
+priv fn be16(b: [u8], at: u64) -> u16 { (b[at].to_u16() << 8) | b[at + 1].to_u16() }
+priv fn be32(b: [u8], at: u64) -> u32 { (be16(b, at).to_u32() << 16) | be16(b, at + 2).to_u32() }
+
+priv fn Net.packet(mut n: Net, ram: mitosis.virtio.Ram, b: [u8])
+    needs { mitosis.host.Host, std.Unsafe } fails { mitosis.virtio.Broken } {
+    if b.len() < 14 { return }
+    match be16(b, 12) {
+        0x0806 => if b.len() >= 42 && b[14..22].eq(b"\x00\x01\x08\x00\x06\x04\x00\x01") {
+            let from = be32(b, 28)
+            if from == 0 || from == be32(b, 38) || from >> 24 >= 224 { return }
+            n.guest = from
+            // Every other address on this network is ours.
+            let a = std.bytes.Bytes.new()
+            a.push_bytes(GUEST_MAC)
+            a.push_bytes(OUR_MAC)
+            a.push_u16_be(0x0806)
+            a.push_u64_be(0x0001_0800_0604_0002)
+            a.push_bytes(OUR_MAC)
+            a.push_bytes(b[38..42])
+            a.push_bytes(b[22..32])
+            let _ = emit(mut n.device, ram, a.view_of(), [])?
+        }
+        0x0800 => {
+            if b.len() < 34 || b[14] != 0x45 { return }
+            let size = be16(b, 16).to_u64()
+            // Fragments are dropped: nothing the guest sends to this link needs them.
+            if size < 20 || 14 + size > b.len() || be16(b, 20) & 0x3fff != 0 { return }
+            let from = be32(b, 26)
+            if from == 0 || from >> 24 >= 224 { return }
+            n.guest = from
+            let body = b[34..14 + size]
+            let to = be32(b, 30)
+            if to != 0 && to == n.metadata.address { n.metadata.stats.inc("rx_accepted"); n.metadata.stats.inc("rx_count") }
+            match b[23] {
+                1 => if to == GATEWAY && body.len() >= 8 && body[0] == 8 {
+                    let reply = std.bytes.Bytes.new()
+                    reply.push_bytes(body)
+                    reply.put_u32_be(0, 0)
+                    let sum = checksum(reply.view_of())
+                    reply.put_u16_be(2, sum)
+                    let head = ip_header(n.guest, 1, GATEWAY, body.len())
+                    let _ = emit(mut n.device, ram, head.view_of(), reply.view_of())?
+                }
+                6 => if segment(body, to) is .Some((s, data)) { n.tcp(ram, s, body[data..])? }
+                17 => if body.len() >= 8 { n.udp(be16(body, 0), to, be16(body, 2), body[8..]) }
+                _ => ()
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn Net.udp(mut n: Net, guest_port: u16, peer: u32, peer_port: u16, data: [u8]) needs { mitosis.host.Host } {
+    for t in n.talks {
+        if t.local == n.guest && t.guest_port == guest_port && t.peer == peer && t.peer_port == peer_port {
+            let _ = mitosis.host.Libc.write(t.fd, data)
+            return
+        }
+    }
+    let .Some(to) = n.route(peer, peer_port) else { return }
+    let .Some(fd) = mitosis.sock.open(false) else { return }
+    if mitosis.host.Libc.connect(fd, mitosis.sock.address(to, peer_port)) != 0 {
+        let _ = mitosis.host.Libc.close(fd)
+        return
+    }
+    // The oldest conversation makes room.
+    if n.talks.len() >= TALKS {
+        let _ = mitosis.host.Libc.close(n.talks[0].fd)
+        let _ = try n.talks.remove(0)
+    }
+    let name = NAME_TALK | n.fresh()
+    let _ = mitosis.host.Os.watch(n.kq, fd, name, false)
+    let _ = mitosis.host.Libc.write(fd, data)
+    n.talks.push(Talk { local: n.guest, name, fd, guest_port, peer, peer_port })
+}
+
+priv fn Net.fresh(mut n: Net) -> u64 {
+    n.counter += 1
+    n.counter
+}
+
+priv fn random32() -> u32 needs { mitosis.host.Host } {
+    let b: [u8; 4] = [0; 4]
+    mitosis.host.Os.random(mut b)
+    be32(b, 0)
+}
+
+priv fn flow(name: u64, fd: i32, phase: Phase, guest_port: u16, peer: u32, peer_port: u16, outbound: bool) -> Flow needs { mitosis.host.Host } {
+    Flow {
+        name, fd, phase, guest_port, peer, peer_port, outbound
+        una: random32(), down: std.bytes.Bytes.new(), sent: 0, down_ended: false, fin_sent: false, fin_acked: false
+        next: 0, up: std.bytes.Bytes.new(), up_ended: false, up_shut: false
+        window: 0, scale: 0, scaled: false, readable: false, writable: false, owes_ack: false, owes_hello: false, stale: .None, moved: true, tries: 0
+    }
+}
+
+priv fn Net.refuse(mut n: Net, ram: mitosis.virtio.Ram, s: Segment, len: u64)
+    needs { mitosis.host.Host, std.Unsafe } fails { mitosis.virtio.Broken } {
+    if s.flags & RST != 0 { return }
+    let extra: u32 = if s.flags & (SYN | FIN) != 0 { 1 } else { 0 }
+    let h = if s.flags & ACK != 0 { tcp_header(n.guest, s.peer, s.peer_port, s.guest_port, s.ack, 0, RST, 0, 0, false) } else {
+        tcp_header(n.guest, s.peer, s.peer_port, s.guest_port, 0, std.u32.wrapping_add(s.seq, len.to_u32() + extra), RST | ACK, 0, 0, false)
+    }
+    let _ = emit(mut n.device, ram, h.view_of(), [])?
+}
+
+priv fn Net.tcp(mut n: Net, ram: mitosis.virtio.Ram, s: Segment, data: [u8])
+    needs { mitosis.host.Host, std.Unsafe } fails { mitosis.virtio.Broken } {
+    let i: u64 = 0
+    while i < n.flows.len() && !(n.flows[i].local == n.guest && n.flows[i].guest_port == s.guest_port && n.flows[i].peer == s.peer && n.flows[i].peer_port == s.peer_port) { i += 1 }
+    if i < n.flows.len() {
+        n.flows[i].hear(s, data)
+        return
+    }
+    if s.flags & (SYN | ACK | RST) != SYN || n.flows.len() >= FLOWS { return n.refuse(ram, s, data.len())? }
+    if n.metadata.address != 0 && s.peer == n.metadata.address && s.peer_port == 80 {
+        let f = flow(n.fresh(), -1, .Greeting, s.guest_port, s.peer, 80, true)
+        f.local = n.guest
+        f.next = std.u32.wrapping_add(s.seq, 1)
+        f.window = s.window
+        f.scale = s.scale
+        f.scaled = s.scaled
+        f.owes_hello = true
+        n.metadata.stats.inc("connections_created")
+        n.flows.push(f)
+        return
+    }
+    let .Some(to) = n.route(s.peer, s.peer_port) else { return n.refuse(ram, s, data.len())? }
+    let .Some(fd) = mitosis.sock.open(true) else { return n.refuse(ram, s, data.len())? }
+    if mitosis.host.Libc.connect(fd, mitosis.sock.address(to, s.peer_port)) != 0 && mitosis.host.Os.errno() != mitosis.host.Os.numbers().in_progress {
+        let _ = mitosis.host.Libc.close(fd)
+        return n.refuse(ram, s, data.len())?
+    }
+    let f = flow(n.fresh(), fd, .Connecting, s.guest_port, s.peer, s.peer_port, true)
+    f.local = n.guest
+    f.next = std.u32.wrapping_add(s.seq, 1)
+    f.window = s.window
+    f.scale = s.scale
+    f.scaled = s.scaled
+    if !mitosis.host.Os.watch(n.kq, fd, f.name, true) {
+        let _ = mitosis.host.Libc.close(fd)
+        return n.refuse(ram, s, data.len())?
+    }
+    n.flows.push(f)
+}
+
+/// Takes in one segment. Answers are sent later, by `Net.pump`.
+priv fn Flow.hear(mut f: Flow, s: Segment, data: [u8]) {
+    if f.phase == .Greeting && !f.outbound && (s.flags & ACK == 0 || s.ack != std.u32.wrapping_add(f.una, 1)) {
+        // The guest speaks of an older connection between the same ports, which the machine it was copied from had.
+        // It has to be told to forget that one before it will hear of this one.
+        if s.flags & (ACK | RST) == ACK { f.stale = .Some(s.ack) }
+        return
+    }
+    f.tries = 0
+    if s.flags & RST != 0 {
+        if s.seq == f.next || f.phase == .Greeting { f.phase = .Gone }
+        return
+    }
+    if f.phase == .Connecting || f.phase == .Gone { return }
+    if f.phase == .Greeting {
+        if s.flags & ACK == 0 || s.ack != std.u32.wrapping_add(f.una, 1) {
+            f.owes_hello = true
+            return
+        }
+        f.una = s.ack
+        f.phase = .Open
+        f.moved = true
+        if !f.outbound {
+            if s.flags & SYN == 0 { return }
+            f.next = std.u32.wrapping_add(s.seq, 1)
+            f.window = s.window
+            f.scale = s.scale
+            f.scaled = s.scaled
+            f.owes_ack = true
+            return
+        }
+    }
+    if s.flags & ACK != 0 {
+        // After a resend the guest may acknowledge more than was sent again, so the limit is what there was to send.
+        let fin: u64 = if f.down_ended && !f.fin_acked { 1 } else { 0 }
+        let acked = std.u32.wrapping_sub(s.ack, f.una).to_u64()
+        if acked <= f.down.len() + fin {
+            if acked > 0 {
+                let bytes = std.num.min(acked, f.down.len())
+                f.down.consume(bytes)
+                f.sent = if f.sent > bytes { f.sent - bytes } else { 0 }
+                f.una = s.ack
+                if acked > bytes {
+                    f.fin_sent = true
+                    f.fin_acked = true
+                }
+                f.moved = true
+            }
+            f.window = s.window << f.scale.to_u32()
+        }
+    }
+    if s.flags & SYN != 0 {
+        f.owes_ack = true
+        return
+    }
+    let len = data.len()
+    let old = std.u32.wrapping_sub(f.next, s.seq).to_u64()
+    if len > 0 || s.flags & FIN != 0 || old != 0 { f.owes_ack = true }
+    if old > len || f.up_ended { return }
+    let fresh = data[old..]
+    let taken = std.num.min(fresh.len(), ROOM - f.up.len())
+    f.up.push_bytes(fresh[..taken])
+    f.next = std.u32.wrapping_add(f.next, taken.to_u32())
+    if s.flags & FIN != 0 && taken == fresh.len() {
+        f.up_ended = true
+        f.next = std.u32.wrapping_add(f.next, 1)
+    }
+}
+
+/// Moves bytes between the socket and the buffers, as far as they go without waiting.
+priv fn Flow.exchange(mut f: Flow, mut part: Vec<u8>) -> bool needs { mitosis.host.Host, std.Unsafe } {
+    while f.readable && !f.down_ended && f.down.len() < ROOM {
+        let want = std.num.min(ROOM - f.down.len(), part.len())
+        let got = mitosis.host.Libc.read(f.fd, mut part[..want])
+        if got > 0 { f.down.push_bytes(part[..got.to_u64()]) } else if got == 0 { f.down_ended = true } else {
+            if mitosis.host.Os.errno() != mitosis.host.Os.numbers().blocked { return false }
+            f.readable = false
+        }
+    }
+    while f.writable && f.up.len() > 0 {
+        let full = f.up.len() > ROOM - MSS * 2
+        let put = mitosis.host.Libc.write(f.fd, f.up.view_of())
+        if put > 0 {
+            f.up.consume(put.to_u64())
+            // The guest may have stopped because we had no room left.
+            if full { f.owes_ack = true }
+        } else {
+            if mitosis.host.Os.errno() != mitosis.host.Os.numbers().blocked { return false }
+            f.writable = false
+        }
+    }
+    if f.up_ended && f.up.len() == 0 && !f.up_shut {
+        let _ = mitosis.host.Libc.shutdown(f.fd, 1)
+        f.up_shut = true
+    }
+    true
+}
+
+/// Sends the guest whatever flow `i` owes it. False if the guest's buffers are full.
+priv fn Net.answer(mut n: Net, ram: mitosis.virtio.Ram, i: u64) -> bool
+    needs { mitosis.host.Host, std.Unsafe } fails { mitosis.virtio.Broken } {
+    let peer = n.flows[i].peer
+    let from = n.flows[i].peer_port
+    let to = n.flows[i].guest_port
+    let next = n.flows[i].next
+    let room = ROOM - n.flows[i].up.len()
+    if n.flows[i].phase == .Greeting {
+        if n.flows[i].stale is .Some(seq) {
+            let h = tcp_header(n.flows[i].local, peer, from, to, seq, 0, RST, 0, 0, false)
+            if !emit(mut n.device, ram, h.view_of(), [])? { return false }
+            n.flows[i].stale = .None
+            n.flows[i].owes_hello = true
+        }
+        if n.flows[i].owes_hello {
+            let flags = if n.flows[i].outbound { SYN | ACK } else { SYN }
+            let h = tcp_header(n.flows[i].local, peer, from, to, n.flows[i].una, next, flags, room, 0, !n.flows[i].outbound || n.flows[i].scaled)
+            if !emit(mut n.device, ram, h.view_of(), [])? { return false }
+            n.flows[i].owes_hello = false
+        }
+        return true
+    }
+    if n.flows[i].phase != .Open { return true }
+    let window = if n.flows[i].scaled { room >> SCALE.to_u32() } else { room }
+    while n.flows[i].sent < n.flows[i].down.len() && n.flows[i].sent < n.flows[i].window {
+        let at = n.flows[i].sent
+        let len = std.num.min(std.num.min(n.flows[i].down.len() - at, n.flows[i].window - at), MSS)
+        let h = tcp_header(n.flows[i].local, peer, from, to, std.u32.wrapping_add(n.flows[i].una, at.to_u32()), next, ACK | PSH, window, len, false)
+        if !emit(mut n.device, ram, h.view_of(), n.flows[i].down.view_of()[at..at + len])? { return false }
+        if n.flows[i].fd == -1 { n.metadata.stats.inc("tx_frames"); n.metadata.stats.add("tx_bytes", len) }
+        n.flows[i].sent += len
+        n.flows[i].owes_ack = false
+    }
+    let end = std.u32.wrapping_add(n.flows[i].una, n.flows[i].sent.to_u32())
+    if n.flows[i].down_ended && n.flows[i].sent == n.flows[i].down.len() && !n.flows[i].fin_sent && n.flows[i].sent < n.flows[i].window {
+        let h = tcp_header(n.flows[i].local, peer, from, to, end, next, ACK | FIN, window, 0, false)
+        if !emit(mut n.device, ram, h.view_of(), [])? { return false }
+        n.flows[i].fin_sent = true
+        n.flows[i].owes_ack = false
+    }
+    if n.flows[i].owes_ack {
+        let after: u32 = if n.flows[i].fin_sent && !n.flows[i].fin_acked { 1 } else { 0 }
+        let h = tcp_header(n.flows[i].local, peer, from, to, std.u32.wrapping_add(end, after), next, ACK, window, 0, false)
+        if !emit(mut n.device, ram, h.view_of(), [])? { return false }
+        n.flows[i].owes_ack = false
+    }
+    true
+}
+
+priv fn Flow.waits(f: Flow) -> bool {
+    f.phase == .Greeting || (f.phase == .Open && (f.down.len() > 0 || (f.down_ended && !f.fin_acked)))
+}
+
+/// Moves every connection on as far as it goes.
+priv fn Net.pump(mut n: Net, ram: mitosis.virtio.Ram)
+    needs { mitosis.host.Host, std.Unsafe } fails { mitosis.virtio.Broken } {
+    if !n.device.live() { return }
+    if n.waiting_tap.len() > 0 {
+        if !deliver(mut n.device, ram, [], n.waiting_tap[12..], n.waiting_tap[..10])? { return }
+        n.waiting_tap.clear()
+    }
+    n.receive_talk(ram)?
+    while n.ends.len() > 0 {
+        if !emit(mut n.device, ram, n.ends.view_of()[..END], [])? { return }
+        n.ends.consume(END)
+    }
+    let part: Vec<u8> = Vec.filled(65536, 0)
+    let i: u64 = 0
+    let waits = false
+    let full = false
+    while i < n.flows.len() {
+        if n.flows[i].phase == .Open && n.flows[i].fd == -1 {
+            n.metadata.exchange(mut n.flows[i])
+        } else if n.flows[i].phase == .Open && !n.flows[i].exchange(mut part) {
+            let h = n.flows[i].reset()
+            let _ = emit(mut n.device, ram, h.view_of(), [])?
+            n.flows[i].phase = .Gone
+        }
+        if !full && !n.answer(ram, i)? { full = true }
+        let done = n.flows[i].fin_acked && n.flows[i].up_shut
+        if done || n.flows[i].phase == .Gone {
+            let _ = mitosis.host.Libc.close(n.flows[i].fd)
+            if n.flows[i].fd == -1 { n.metadata.stats.inc("connections_destroyed") }
+            let _ = try n.flows.swap_remove(i)
+            continue
+        }
+        if n.flows[i].waits() { waits = true }
+        i += 1
+    }
+    if waits && !n.alarmed { n.alarmed = mitosis.host.Os.alarm(n.kq, RETRY_MS) }
+}
+
+/// A segment that ends the connection at once.
+priv fn Flow.reset(f: Flow) -> std.bytes.Bytes {
+    let extra: u32 = if f.phase == .Greeting || (f.fin_sent && !f.fin_acked) { 1 } else { 0 }
+    tcp_header(f.local, f.peer, f.peer_port, f.guest_port, std.u32.wrapping_add(f.una, f.sent.to_u32() + extra), f.next, RST | ACK, 0, 0, false)
+}
+
+/// The guest rang queue `q`.
+pub fn Net.work(mut n: Net, q: u32, ram: mitosis.virtio.Ram) needs { mitosis.host.Host, std.Unsafe } {
+    try {
+        if q == 1 { n.transmit(ram)? }
+        n.pump(ram)?
+    } catch { mitosis.virtio.Broken { why } => {
+        let _ = why
+        n.device.stats.inc("event_fails")
+        n.tx.blocked = false
+        n.udp_due = 0xffff_ffff_ffff_ffff
+        n.device.fail_guest()
+    } }
+}
+
+priv fn Net.receive_talk(mut n: Net, ram: mitosis.virtio.Ram)
+    needs { mitosis.host.Host, std.Unsafe } fails { mitosis.virtio.Broken } {
+    n.udp_due = 0xffff_ffff_ffff_ffff
+    let budget: u64 = 32
+    if n.datagram.len() > 0 {
+        if !emit(mut n.device, ram, n.datagram, [])? { return }
+        n.datagram.clear()
+        budget -= 1
+    }
+    if n.talks.len() == 0 { return }
+    let part: Vec<u8> = Vec.filled(65536, 0)
+    let idle: u64 = 0
+    while idle < n.talks.len() && budget > 0 {
+        let i = n.cursor % n.talks.len()
+        n.cursor = i + 1
+        idle += 1
+        if !n.talks[i].readable { continue }
+        budget -= 1
+        let got = mitosis.host.Libc.read(n.talks[i].fd, mut part)
+        if got < 0 { n.talks[i].readable = false; continue }
+        idle = 0
+        let len = got.to_u64()
+        if len > MTU - 28 { continue }
+        let h = ip_header(n.talks[i].local, 17, n.talks[i].peer, 8 + len)
+        h.push_u16_be(n.talks[i].peer_port)
+        h.push_u16_be(n.talks[i].guest_port)
+        h.push_u16_be((8 + len).to_u16())
+        h.push_u16_be(0)
+        if !emit(mut n.device, ram, h.view_of(), part[..len])? {
+            h.push_bytes(part[..len])
+            n.datagram = h.into_vec()
+            return
+        }
+    }
+    if budget == 0 { n.udp_due = mitosis.host.Os.micros() + 1000 }
+}
+
+/// Handles whatever happened on the host's side. Never waits.
+pub fn Net.wake(mut n: Net, ram: mitosis.virtio.Ram) needs { mitosis.host.Host, std.Unsafe } {
+    try {
+        if n.tap_fd >= 0 {
+            if !n.device.live() || n.waiting_tap.len() > 0 { return }
+            n.device.stats.inc("rx_tap_event_count")
+            let frame: Vec<u8> = Vec.filled(65562, 0)
+            for _i in 0..64 {
+                let got = mitosis.host.Libc.read(n.tap_fd, mut frame)
+                if got < 0 { if mitosis.host.Os.errno() != mitosis.host.Os.numbers().blocked { n.device.stats.inc("tap_read_fails") }; break }
+                if got < 26 { break }
+                if !deliver(mut n.device, ram, [], frame[12..got.to_u64()], frame[..10])? {
+                    n.waiting_tap = std.slice.to_vec(frame[..got.to_u64()])
+                    break
+                }
+            }
+            return
+        }
+        for e in mitosis.host.Os.events(n.kq) {
+            if e.what == .Timer {
+                n.alarmed = false
+                for i in 0..n.flows.len() {
+                    if n.flows[i].waits() && !n.flows[i].moved {
+                        n.flows[i].sent = 0
+                        n.flows[i].fin_sent = n.flows[i].fin_acked
+                        n.flows[i].owes_hello = true
+                        // A closed window may have opened without our hearing of it, so one byte goes out regardless.
+                        n.flows[i].window = std.num.max(n.flows[i].window, 1)
+                        n.flows[i].tries += 1
+                        if n.flows[i].tries > (if n.flows[i].phase == .Greeting { PATIENCE } else { LONG_PATIENCE }) {
+                            let h = n.flows[i].reset()
+                            let _ = emit(mut n.device, ram, h.view_of(), [])?
+                            n.flows[i].phase = .Gone
+                        }
+                    }
+                    n.flows[i].moved = false
+                }
+                continue
+            }
+            if e.name & NAME_LISTENER != 0 {
+                let l = e.name & 0xffff
+                while n.flows.len() < FLOWS {
+                    let .Some(fd) = mitosis.sock.accept(n.listeners[l].fd) else { break }
+                    let name = n.fresh()
+                    let f = flow(name, fd, .Greeting, n.listeners[l].guest, GATEWAY, (20000 + name % 40000).to_u16(), false)
+                    f.local = n.guest
+                    f.owes_hello = true
+                    f.writable = true
+                    f.readable = true
+                    if mitosis.host.Os.watch(n.kq, fd, name, true) { n.flows.push(f) } else { let _ = mitosis.host.Libc.close(fd) }
+                }
+                continue
+            }
+            if e.name & NAME_TALK != 0 {
+                if !n.device.live() { continue }
+                for i in 0..n.talks.len() { if n.talks[i].name == e.name {
+                    n.talks[i].readable = true
+                    break
+                } }
+                continue
+            }
+            for i in 0..n.flows.len() { if n.flows[i].name == e.name {
+                if e.what == .Read { n.flows[i].readable = true } else { n.flows[i].writable = true }
+                if n.flows[i].phase == .Connecting {
+                    if mitosis.sock.outcome(n.flows[i].fd) != 0 {
+                        let h = n.flows[i].reset()
+                        h.put_u32_be(38, 0)
+                        let _ = emit(mut n.device, ram, h.view_of(), [])?
+                        n.flows[i].phase = .Gone
+                    } else if e.what == .Write {
+                        n.flows[i].phase = .Greeting
+                        n.flows[i].owes_hello = true
+                    }
+                }
+                break
+            } }
+        }
+        n.pump(ram)?
+    } catch { mitosis.virtio.Broken { why } => {
+        let _ = why
+        n.device.stats.inc("event_fails")
+        n.tx.blocked = false
+        n.udp_due = 0xffff_ffff_ffff_ffff
+        n.device.fail_guest()
+    } }
+}
+
+/// The guest reset its card. Connections cannot outlive that.
+pub fn Net.drop_all(mut n: Net) needs { mitosis.host.Host } {
+    n.datagram.clear()
+    n.waiting_tap.clear()
+    n.tx.blocked = false
+    n.udp_due = 0xffff_ffff_ffff_ffff
+    for f in n.flows { let _ = mitosis.host.Libc.close(f.fd) }
+    n.flows.clear()
+    for t in n.talks { let _ = mitosis.host.Libc.close(t.fd) }
+    n.talks.clear()
+    n.ends.clear()
+}
+
+/// The card, and for each open connection the packet that ends it. The sockets belong to this process and cannot be
+/// copied, so a copy tells its guest at once instead of leaving it to wait for a reply that never comes.
+pub fn Net.freeze(n: Net, mut out: std.bytes.Bytes) {
+    out.push_u32_le(n.guest)
+    n.device.freeze(mut out)
+    let live = (n.ends.len() / END).to_u32()
+    for f in n.flows { if f.phase != .Connecting && f.phase != .Gone { live += 1 } }
+    out.push_u32_le(std.num.min(live.to_u64(), 64 * FLOWS).to_u32())
+    let left = 64 * FLOWS - n.ends.len() / END
+    out.push_bytes(n.ends.view_of())
+    for f in n.flows { if f.phase != .Connecting && f.phase != .Gone {
+        if left == 0 { break }
+        left -= 1
+        out.push_bytes(f.reset().view_of())
+    } }
+}
+
+/// Restores the card. The next `Net.work` or `Net.wake` begins to end the old connections.
+pub fn Net.thaw(mut n: Net, mut r: std.bytes.Reader, ram: mitosis.virtio.Ram, version: u32) -> Option<()> {
+    if version >= 5 { n.guest = r.u32_le()? }
+    n.device.thaw(mut r, ram)?
+    let live = r.u32_le()?
+    if live.to_u64() > 64 * FLOWS { return .None }
+    n.ends.push_bytes(r.take(live.to_u64() * END)?)
+    .Some(())
+}
+
+/// Advertise the configured address on either the built-in network or TAP.
+pub fn Net.set_mac(mut n: Net, mac: [u8; 6]) {
+    for i in 0..6 { n.device.config[i] = mac[i] }
+}

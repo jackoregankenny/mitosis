@@ -1,0 +1,302 @@
+/// Virtio devices, version 1, in their memory-mapped form: the registers and queues that disk and network share.
+/// Everything here is written by the guest, so every address is checked before the host touches it.
+namespace mitosis.virtio
+
+/// Guest RAM as the host sees it.
+@derive(Copy)
+pub struct Ram { pub host: u64, pub base: u64, pub size: u64 }
+
+/// x86 uses packed host RAM and snapshot offsets. The PCI hole exists only in guest physical addresses.
+pub const LOW_RAM: u64 = 0xc000_0000
+pub const HIGH_RAM: u64 = 0x1_0000_0000
+
+/// Only for addresses already checked by Ram.find (including all ready rings).
+priv fn Ram.offset(r: Ram, at: u64) -> u64 {
+    if r.base == 0 && at >= HIGH_RAM { return at - (HIGH_RAM - LOW_RAM) }
+    at - r.base
+}
+
+pub fn Ram.physical(r: Ram, offset: u64) -> u64 {
+    if r.base == 0 && offset >= LOW_RAM { return HIGH_RAM + (offset - LOW_RAM) }
+    r.base + offset
+}
+
+/// Host address of `len` bytes at guest address `at`, if all of them are RAM.
+pub fn Ram.find(r: Ram, at: u64, len: u64) -> Option<u64> {
+    if at < r.base || len > r.size { return .None }
+    if r.base == 0 && at < HIGH_RAM && (at >= LOW_RAM || len > LOW_RAM - at) { return .None }
+    let off = r.offset(at)
+    if off > r.size - len { return .None }
+    .Some(r.host + off)
+}
+
+/// The guest broke the rules of a queue. The device stops until the guest resets it.
+@derive(Copy, std.Eq, std.Show)
+pub struct Broken { pub why: u32 }
+
+const MAX: u32 = 256
+priv const NEXT: u16 = 1
+priv const WRITE: u16 = 2
+priv const INDIRECT: u16 = 4
+
+/// Ring addresses are guest addresses until the queue is ready, and are only used after `Queue.check`.
+@derive(Copy)
+pub struct Queue {
+    pub size: u32 = 0
+    pub ready: bool = false
+    pub desc: u64 = 0
+    pub avail: u64 = 0
+    pub used: u64 = 0
+    /// How many requests were taken from the guest, and how many were given back. Both wrap.
+    pub taken: u16 = 0
+    pub given: u16 = 0
+}
+
+/// One stretch of memory in a request. `write` means that the device fills it.
+@derive(Copy)
+pub struct Part { pub host: u64, pub len: u64, pub write: bool }
+
+pub struct Chain { pub head: u16, pub parts: Vec<Part> }
+
+/// Whether the rings are whole, aligned and in RAM.
+priv fn Queue.check(q: Queue, ram: Ram) -> bool {
+    let n = q.size.to_u64()
+    if n == 0 || n > MAX.to_u64() || n & (n - 1) != 0 { return false }
+    if q.desc % 16 != 0 || q.avail % 2 != 0 || q.used % 4 != 0 { return false }
+    ram.find(q.desc, 16 * n).is_some() && ram.find(q.avail, 6 + 2 * n).is_some() && ram.find(q.used, 6 + 8 * n).is_some()
+}
+
+/// How many requests wait.
+pub fn Queue.waiting(q: Queue, ram: Ram) -> u64 needs { std.Unsafe } fails { Broken } {
+    if !q.ready { return 0 }
+    let index = std.ffi.Ptr.from_raw<u16>(ram.host + ram.offset(q.avail)).read_at(1)
+    std.sync.fence(.SeqCst)
+    let n = std.u16.wrapping_sub(index, q.taken).to_u64()
+    if n > q.size.to_u64() { fail Broken { why: 1 } }
+    n
+}
+
+pub fn Queue.take(mut q: Queue, ram: Ram) -> Option<Chain> needs { std.Unsafe } fails { Broken } {
+    if q.waiting(ram)? == 0 { return .None }
+    .Some(q.take_waiting(ram)?)
+}
+
+/// Only for a request counted by waiting().
+pub fn Queue.take_waiting(mut q: Queue, ram: Ram) -> Chain needs { std.Unsafe } fails { Broken } {
+    if !q.ready { fail Broken { why: 1 } }
+    let size = q.size.to_u64()
+    let avail = std.ffi.Ptr.from_raw<u16>(ram.host + ram.offset(q.avail))
+    let table = std.ffi.Ptr.from_raw<u64>(ram.host + ram.offset(q.desc))
+    let head = avail.read_at(2 + q.taken.to_u64() % size)
+    let parts: Vec<Part> = []
+    let at = head.to_u64()
+    while true {
+        if at >= size || parts.len() >= size { fail Broken { why: 2 } }
+        let address = table.read_at(at * 2)
+        let rest = table.read_at(at * 2 + 1)
+        let len = rest & 0xffff_ffff
+        let flags = ((rest >> 32) & 0xffff).to_u16()
+        if flags & INDIRECT != 0 { fail Broken { why: 3 } }
+        let .Some(host) = ram.find(address, len) else { fail Broken { why: 4 } }
+        parts.push(Part { host, len, write: flags & WRITE != 0 })
+        if flags & NEXT == 0 { break }
+        at = rest >> 48
+    }
+    q.taken = std.u16.wrapping_add(q.taken, 1)
+    Chain { head, parts }
+}
+
+/// Puts the last `n` requests back, to be taken again later.
+pub fn Queue.untake(mut q: Queue, n: u64) { q.taken = std.u16.wrapping_sub(q.taken, (n & 0xffff).to_u16()) }
+
+/// Writes a finished request into the used ring. The guest sees it after `Queue.publish`.
+pub fn Queue.give(mut q: Queue, ram: Ram, head: u16, len: u64) needs { std.Unsafe } {
+    let used = std.ffi.MutPtr.from_raw<u32>(ram.host + ram.offset(q.used))
+    let slot = q.given.to_u64() % q.size.to_u64()
+    used.write_at(1 + slot * 2, head.to_u32())
+    used.write_at(2 + slot * 2, (len & 0xffff_ffff).to_u32())
+    q.given = std.u16.wrapping_add(q.given, 1)
+}
+
+/// Shows the guest everything given so far. True if it wants an interrupt for that.
+pub fn Queue.publish(q: Queue, ram: Ram) -> bool needs { std.Unsafe } {
+    std.sync.fence(.SeqCst)
+    std.ffi.MutPtr.from_raw<u16>(ram.host + ram.offset(q.used)).write_at(1, q.given)
+    std.sync.fence(.SeqCst)
+    std.ffi.Ptr.from_raw<u16>(ram.host + ram.offset(q.avail)).read_at(0) & 1 == 0
+}
+
+const VERSION_1: u64 = 1 << 32
+priv const FEATURES_OK: u32 = 8
+priv const DRIVER_OK: u32 = 4
+priv const NEEDS_RESET: u32 = 0x40
+
+pub struct Device {
+    pub stats: mitosis.stats.Data = mitosis.stats.Data {}
+    pub limit: mitosis.limits.Limit = mitosis.limits.Limit {}
+    pub pending: u64 = 0
+    pub kind: u32
+    /// Features the guest may choose, and those it must.
+    priv offered: u64
+    priv required: u64
+    priv accepted: u64 = 0
+    priv offered_half: u32 = 0
+    priv accepted_half: u32 = 0
+    priv chosen: u32 = 0
+    priv status: u32 = 0
+    /// Bit 0: used rings changed. Bit 1: the configuration, or the status, changed.
+    pub interrupt: u32 = 0
+    pub queues: Vec<Queue>
+    pub config: Vec<u8>
+}
+
+/// What a register write asks of the device behind it.
+@derive(Copy, std.Eq, std.Show)
+pub enum Asked {
+    Nothing
+    /// Look at this queue.
+    Notify { queue: u32 }
+    Reset
+}
+
+pub fn Device.new(kind: u32, offered: u64, required: u64, queues: u64, move config: Vec<u8>) -> Device {
+    Device { kind, offered: offered | VERSION_1, required: required | VERSION_1, queues: Vec.filled(queues, Queue {}), config }
+}
+
+/// Whether the guest took up all of `features`.
+pub fn Device.accepts(d: Device, features: u64) -> bool { d.accepted & features == features }
+
+/// Changes four bytes of the configuration. With `tell`, the guest is made to look.
+pub fn Device.configure(mut d: Device, at: u64, value: u32, tell: bool) {
+    for i in 0..4u64 { d.config[at + i] = ((value >> (8 * i.to_u32())) & 0xff).to_u8() }
+    if tell && d.live() { d.interrupt = d.interrupt | 2 }
+}
+
+pub fn Device.live(d: Device) -> bool { d.status & (DRIVER_OK | FEATURES_OK) == (DRIVER_OK | FEATURES_OK) && d.status & NEEDS_RESET == 0 }
+
+pub fn Device.fail_guest(mut d: Device) {
+    d.pending = 0
+    d.limit.blocked = false
+    d.status = d.status | NEEDS_RESET
+    d.interrupt = d.interrupt | 2
+}
+
+priv fn half(x: u64, high: u32) -> u64 {
+    match high {
+        0 => x & 0xffff_ffff
+        1 => x >> 32
+        _ => 0
+    }
+}
+
+pub fn Device.read(d: Device, reg: u64, width: u64) -> u64 {
+    if reg >= 0x100 {
+        let out: u64 = 0
+        for i in 0..width {
+            let at = reg - 0x100 + i
+            if at < d.config.len() { out = out | (d.config[at].to_u64() << (8 * i)) }
+        }
+        return out
+    }
+    match reg {
+        0x000 => 0x7472_6976
+        0x004 => 2
+        0x008 => d.kind.to_u64()
+        0x00c => 0x4f54_494d
+        0x010 => half(d.offered, d.offered_half)
+        0x034 => if d.chosen.to_u64() < d.queues.len() { MAX.to_u64() } else { 0 }
+        0x044 => if d.chosen.to_u64() < d.queues.len() && d.queues[d.chosen.to_u64()].ready { 1 } else { 0 }
+        0x060 => d.interrupt.to_u64()
+        0x070 => d.status.to_u64()
+        _ => 0
+    }
+}
+
+priv fn low(old: u64, v: u64) -> u64 { (old >> 32 << 32) | v }
+priv fn high(old: u64, v: u64) -> u64 { (old & 0xffff_ffff) | (v << 32) }
+
+pub fn Device.write(mut d: Device, reg: u64, value: u64, ram: Ram) -> Asked {
+    let v = value & 0xffff_ffff
+    match reg {
+        0x014 => { d.offered_half = v.to_u32() }
+        0x020 => if d.status & FEATURES_OK == 0 {
+            if d.accepted_half == 0 { d.accepted = low(d.accepted, v) }
+            if d.accepted_half == 1 { d.accepted = high(d.accepted, v) }
+        }
+        0x024 => { d.accepted_half = v.to_u32() }
+        0x030 => { d.chosen = v.to_u32() }
+        0x050 => if d.live() && v < d.queues.len() { return .Notify { queue: v.to_u32() } }
+        0x064 => { d.interrupt = d.interrupt & ~v.to_u32() }
+        0x070 => {
+            if v == 0 {
+                d.pending = 0
+                d.limit.blocked = false
+                d.status = 0
+                d.accepted = 0
+                d.interrupt = 0
+                for i in 0..d.queues.len() { d.queues[i] = Queue {} }
+                return .Reset
+            }
+            // The guest reads FEATURES_OK back: a clear bit means that its choice was refused.
+            let bad = d.accepted & ~d.offered != 0 || d.accepted & d.required != d.required
+            let next = v.to_u32() | (d.status & NEEDS_RESET)
+            d.status = if bad { next & ~FEATURES_OK } else { next }
+        }
+        _ => if d.chosen.to_u64() < d.queues.len() {
+            let i = d.chosen.to_u64()
+            // The rings of a running queue do not move.
+            if d.queues[i].ready && reg != 0x044 { return .Nothing }
+            match reg {
+                0x038 => { d.queues[i].size = v.to_u32() }
+                0x044 => { d.queues[i].ready = v == 1 && d.queues[i].check(ram) }
+                0x080 => { d.queues[i].desc = low(d.queues[i].desc, v) }
+                0x084 => { d.queues[i].desc = high(d.queues[i].desc, v) }
+                0x090 => { d.queues[i].avail = low(d.queues[i].avail, v) }
+                0x094 => { d.queues[i].avail = high(d.queues[i].avail, v) }
+                0x0a0 => { d.queues[i].used = low(d.queues[i].used, v) }
+                0x0a4 => { d.queues[i].used = high(d.queues[i].used, v) }
+                _ => ()
+            }
+        }
+    }
+    .Nothing
+}
+
+/// Everything the guest set. What the device offers is not included: `thaw` starts from a new device of the same kind.
+pub fn Device.freeze(d: Device, mut out: std.bytes.Bytes) {
+    out.push_u64_le(d.accepted)
+    for v in [d.offered_half, d.accepted_half, d.chosen, d.status, d.interrupt] { out.push_u32_le(v) }
+    for q in d.queues {
+        out.push_u32_le(q.size)
+        out.push_byte(if q.ready { 1 } else { 0 })
+        for v in [q.desc, q.avail, q.used] { out.push_u64_le(v) }
+        out.push_u16_le(q.taken)
+        out.push_u16_le(q.given)
+    }
+}
+
+/// `.None` means that the state is damaged, or belongs to a device that offered something else.
+pub fn Device.thaw(mut d: Device, mut r: std.bytes.Reader, ram: Ram) -> Option<()> {
+    d.accepted = r.u64_le()?
+    d.offered_half = r.u32_le()?
+    d.accepted_half = r.u32_le()?
+    d.chosen = r.u32_le()?
+    d.status = r.u32_le()?
+    d.interrupt = r.u32_le()?
+    if d.accepted & ~d.offered != 0 { return .None }
+    for i in 0..d.queues.len() {
+        let q = Queue {}
+        q.size = r.u32_le()?
+        let ready = r.u8()?
+        if ready > 1 { return .None }
+        q.ready = ready == 1
+        q.desc = r.u64_le()?
+        q.avail = r.u64_le()?
+        q.used = r.u64_le()?
+        q.taken = r.u16_le()?
+        q.given = r.u16_le()?
+        if q.ready && !q.check(ram) { return .None }
+        d.queues[i] = q
+    }
+    .Some(())
+}
